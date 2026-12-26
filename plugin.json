@@ -1,0 +1,8 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "work.bots",
+	"version": "0.1.0",
+	"title": "Bots",
+	"description": "Personal and work bots app with animated Bloub SVG mascots.",
+	"requires": ["pi.chrome", "pi.coding", "pi.home", "pi.prompt", "pi.sessions", "pi.things"]
+}
