@@ -2,18 +2,38 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { EXPRESSIONS, POSES, STATES } from "@meowsora/bloub-core";
 import {
+	AdaptiveVad,
+	BARGE_IN_ECHO_CORR_THRESHOLD,
+	BARGE_IN_MAX_RMS,
+	BARGE_IN_MIN_RMS_HEADSET,
+	BARGE_IN_MIN_RMS_SPEAKER,
+	bargeInRmsThreshold,
 	chunkSpeechText,
 	deriveSttEngineLabel,
+	echoCancellationFor,
 	encodeWav16kMono,
 	extractLiveAssistantSnapshot,
 	extractReadySentences,
+	extractTrailingCaption,
 	formatCallDuration,
+	isConfirmedBargeInTranscript,
+	isEcho,
+	isStopVoiceCommand,
 	isWhisperHallucination,
+	isWornHeadsetDevice,
 	latestFinalAssistantReply,
+	meaningfulTranscript,
+	MicEnvelopeAccumulator,
+	microphoneErrorMessage,
+	PlaybackEnvelopeRef,
 	pcm16ToFloat32,
+	speechOpenThreshold,
 	splitEvenPcmBytes,
 	stripMarkdownForSpeech,
 	summarizeTranscript,
+	tailChunks,
+	VAD_MAX_LEVEL,
+	VAD_MIN_LEVEL,
 	voicePhaseToMascotProps,
 } from "../voice-helpers.ts";
 
@@ -180,6 +200,8 @@ describe("voice-helpers", () => {
 			],
 			docs: {
 				"pi.live": {
+					run: { taskId: 101 },
+					tools: [{ status: "done" }, { status: "running" }],
 					generation: {
 						attempt: 2,
 						message: {
@@ -195,10 +217,20 @@ describe("voice-helpers", () => {
 		});
 		assert.deepEqual(snap.committed, [{ id: 10, text: "First reply.", stopReason: "stop" }]);
 		assert.deepEqual(snap.live, {
+			key: "101:2",
 			attempt: 2,
 			text: "Streaming sentence one. Streaming two",
 			closed: true,
 		});
+		assert.equal(snap.busy, true);
+		assert.equal(snap.working, true);
+
+		const doneToolsSnap = extractLiveAssistantSnapshot({
+			entries: [],
+			docs: { "pi.live": { run: { taskId: 101 }, tools: [{ status: "done" }] } },
+		});
+		assert.equal(doneToolsSnap.busy, true);
+		assert.equal(doneToolsSnap.working, false);
 	});
 
 	it("splits streaming markdown incrementally without shifting raw offsets or breaking code/decimals", () => {
@@ -282,5 +314,321 @@ describe("voice-helpers", () => {
 		});
 		assert.equal(snap.maxEntryId, 9);
 		assert.deepEqual(snap.committedUsers, [{ id: 5, text: "Hello Jarvis" }]);
+	});
+
+	it("asymmetric AdaptiveVad drops floor fast, resists floor poisoning, flushes echo preRoll, and detects quiet speech", () => {
+		const vad = new AdaptiveVad({ onsetMs: 60, minVoicedMs: 120, silenceMs: 240, prerollMs: 120 });
+		const sr = 16_000;
+		const makeFrame = (amp: number) => new Float32Array(320).fill(amp); // 20ms per frame
+		let now = 1_000;
+
+		// 1. Start loud (0.04), then drop to room silence (0.0005) — floor must fall fast to room silence within 2s
+		vad.observe(makeFrame(0.04), sr, now);
+		for (let i = 0; i < 100; i++) {
+			now += 20;
+			vad.observe(makeFrame(0.0005), sr, now);
+		}
+		assert.ok(vad.floor < 0.0007, `floor should fall fast in silence, got ${vad.floor}`);
+		assert.equal(speechOpenThreshold(vad.floor), VAD_MIN_LEVEL);
+		assert.equal(speechOpenThreshold(0.5), VAD_MAX_LEVEL);
+
+		// 2. Quiet MacBook speech (0.005 RMS, un-AGC'd) triggers speech_start and does NOT poison floor
+		let started = false;
+		const floorBefore = vad.floor;
+		for (let i = 0; i < 10; i++) {
+			now += 20;
+			const obs = vad.observe(makeFrame(0.005), sr, now);
+			if (obs.kind === "speech_start") started = true;
+		}
+		assert.equal(started, true, "0.005 RMS speech must trigger speech_start");
+		assert.ok(vad.floor < floorBefore + 0.0005, "speaking must not poison ambient floor");
+
+		// 3. Silence ends the utterance and returns captured chunks
+		let endedChunks: readonly Float32Array[] | undefined;
+		for (let i = 0; i < 20; i++) {
+			now += 20;
+			const obs = vad.observe(makeFrame(0.0004), sr, now);
+			if (obs.kind === "speech_end") endedChunks = obs.chunks;
+		}
+		assert.ok(endedChunks !== undefined && endedChunks.length > 0, "silence after voiced speech must emit speech_end");
+
+		// 4. Echo-tail gating drops loud TTS audio and flushes preRoll cleanly
+		vad.setGatedUntil(now + 500);
+		for (let i = 0; i < 20; i++) {
+			now += 20;
+			const obs = vad.observe(makeFrame(0.2), sr, now);
+			assert.equal(obs.kind, "gated");
+		}
+		assert.equal(vad.speechActive, false);
+		assert.ok(vad.floor < 0.002, "gated echo frames must not raise floor");
+	});
+
+	it("echoCancellationFor disables AEC on headphones/AirPods and enables it on speakers", () => {
+		assert.equal(
+			echoCancellationFor([{ kind: "audiooutput", deviceId: "default", label: "Default - AirPods Pro" }]),
+			false,
+		);
+		assert.equal(
+			echoCancellationFor([{ kind: "audiooutput", deviceId: "default", label: "External Headphones" }]),
+			false,
+		);
+		assert.equal(
+			echoCancellationFor([{ kind: "audiooutput", deviceId: "default", label: "MacBook Pro Speakers" }]),
+			true,
+		);
+		assert.equal(echoCancellationFor([]), true);
+	});
+
+	it("matches whole-utterance VI/EN stop commands only and rejects echo/fillers cleanly", () => {
+		assert.equal(isStopVoiceCommand("stop"), true);
+		assert.equal(isStopVoiceCommand("Dừng lại!"), true);
+		assert.equal(isStopVoiceCommand("thôi."), true);
+		assert.equal(isStopVoiceCommand("im đi"), true);
+		assert.equal(isStopVoiceCommand("Đừng dừng ở đây nhé"), false);
+		assert.equal(isStopVoiceCommand("Please don't stop the server"), false);
+		assert.equal(isStopVoiceCommand(""), false);
+
+		assert.equal(meaningfulTranscript("um hm à"), false);
+		assert.equal(meaningfulTranscript("Có"), true);
+		assert.equal(meaningfulTranscript("2"), true);
+
+		assert.equal(
+			isEcho("Tất cả các dịch vụ đều đang chạy ổn định", ["Tất cả các dịch vụ đều đang chạy ổn định rồi ạ."]),
+			true,
+		);
+		assert.equal(isEcho("Cảm ơn", ["Ok cảm ơn bạn nhiều lắm"]), false, "short <3-word reply is never echo");
+		assert.equal(isEcho("Kiểm tra log lỗi server giúp tao", ["Tất cả dịch vụ đang chạy bình thường"]), false);
+	});
+
+	it("slices trailing PCM chunks, formats trailing captions, and produces helpful mic errors", () => {
+		const chunks = [new Float32Array(16_000).fill(1), new Float32Array(16_000).fill(2), new Float32Array(16_000).fill(3)];
+		const tail = tailChunks(chunks, 16_000, 1.5);
+		const total = tail.reduce((acc, c) => acc + c.length, 0);
+		assert.equal(total, 24_000);
+		assert.equal(tail[0]![0], 2);
+		assert.equal(tail[1]![0], 3);
+
+		assert.equal(extractTrailingCaption("Xin chào Jarvis", 40), "Xin chào Jarvis");
+		const long = "Một câu rất dài đang được nói liên tục để kiểm tra hiển thị chữ mới nhất ở cuối dòng";
+		const trimmed = extractTrailingCaption(long, 32);
+		assert.ok(trimmed.startsWith("…"));
+		assert.ok(trimmed.endsWith("cuối dòng"));
+		assert.ok(trimmed.length <= 32);
+
+		const denied = new Error("denied");
+		denied.name = "NotAllowedError";
+		assert.ok(microphoneErrorMessage(denied).includes("blocked"));
+	});
+
+	it("positively identifies worn headsets without matching speakerphones or falling back when outputs exist", () => {
+		// Desktop: inspects active audiooutput only
+		assert.equal(
+			isWornHeadsetDevice([{ kind: "audiooutput", deviceId: "default", label: "Default - AirPods Pro" }]),
+			true,
+		);
+		assert.equal(
+			isWornHeadsetDevice(
+				[
+					{ kind: "audiooutput", deviceId: "default", label: "MacBook Pro Speakers" },
+					{ kind: "audioinput", deviceId: "mic1", label: "AirPods Pro" },
+				],
+				"AirPods Pro",
+			),
+			false,
+			"must not fall back to mic label when audiooutput exists and points to speakers",
+		);
+
+		// iOS Safari (audiooutput list empty): inspects active mic track label only
+		assert.equal(isWornHeadsetDevice([], "AirPods Pro"), true);
+		assert.equal(isWornHeadsetDevice([], "Beats Fit Pro"), true);
+		assert.equal(isWornHeadsetDevice([], "iPhone Microphone"), false);
+		assert.equal(isWornHeadsetDevice([], undefined), false);
+
+		// Never match bare Bluetooth / Hands-Free (car kits & speakerphones report those)
+		assert.equal(isWornHeadsetDevice([], "Bluetooth Speaker"), false);
+		assert.equal(isWornHeadsetDevice([], "Hands-Free AG Audio"), false);
+		assert.equal(
+			isWornHeadsetDevice([{ kind: "audiooutput", deviceId: "default", label: "Bluetooth Speaker" }]),
+			false,
+		);
+		assert.equal(
+			echoCancellationFor([{ kind: "audiooutput", deviceId: "default", label: "Bluetooth Speaker" }]),
+			true,
+		);
+	});
+
+	it("computes barge-in thresholds and AdaptiveVad.beginSpeechFrom preserves ambient floor", () => {
+		assert.equal(bargeInRmsThreshold(0.0005, true), BARGE_IN_MIN_RMS_HEADSET);
+		assert.equal(bargeInRmsThreshold(0.0005, false), BARGE_IN_MIN_RMS_SPEAKER);
+		assert.equal(bargeInRmsThreshold(0.05, true), BARGE_IN_MAX_RMS);
+
+		const vad = new AdaptiveVad({ onsetMs: 60, minVoicedMs: 200, silenceMs: 120, prerollMs: 100 });
+		const sr = 16_000;
+		let now = 1_000;
+		for (let i = 0; i < 40; i++) {
+			now += 20;
+			vad.observe(new Float32Array(320).fill(0.001), sr, now);
+		}
+		const learnedFloor = vad.floor;
+		assert.ok(learnedFloor > 0.0008 && learnedFloor < 0.0012);
+
+		// Seed from barge-in while gated: must clear gate, enter speechActive, and preserve floor
+		vad.setGatedUntil(now + 5_000);
+		vad.beginSpeechFrom([new Float32Array(320).fill(0.02)], 200);
+		assert.equal(vad.speechActive, true);
+		assert.equal(vad.floor, learnedFloor);
+
+		// Silence emits speech_end because voicedMs >= minVoicedMs
+		let ended = false;
+		for (let i = 0; i < 10; i++) {
+			now += 20;
+			const obs = vad.observe(new Float32Array(320).fill(0.0003), sr, now);
+			if (obs.kind === "speech_end") ended = true;
+		}
+		assert.equal(ended, true);
+		assert.equal(vad.speechActive, false);
+
+		// When #floor is still undefined (fresh VAD or after resetAll), continuous un-AGC'd speech
+		// at 0.008 RMS after beginSpeechFrom MUST stay speaking (not counted as silence) and
+		// ensureMinVoiced() promotes confirmed crisp utterances past minVoicedMs.
+		const freshVad = new AdaptiveVad({ onsetMs: 60, minVoicedMs: 200, silenceMs: 200, prerollMs: 100 });
+		freshVad.beginSpeechFrom([new Float32Array(320).fill(0.008)], 160);
+		for (let i = 0; i < 20; i++) {
+			now += 20;
+			const obs = freshVad.observe(new Float32Array(320).fill(0.008), sr, now);
+			assert.equal(obs.kind, "speaking", "0.008 RMS speech with undefined #floor must remain speaking");
+		}
+		const crispVad = new AdaptiveVad({ onsetMs: 60, minVoicedMs: 200, silenceMs: 120, prerollMs: 100 });
+		crispVad.beginSpeechFrom([new Float32Array(320).fill(0.008)], 160);
+		crispVad.ensureMinVoiced();
+		let crispEnded = false;
+		for (let i = 0; i < 10; i++) {
+			now += 20;
+			if (crispVad.observe(new Float32Array(320).fill(0.0003), sr, now).kind === "speech_end") crispEnded = true;
+		}
+		assert.equal(crispEnded, true, "ensureMinVoiced() must let confirmed crisp 160ms utterances emit speech_end");
+	});
+
+	it("PlaybackEnvelopeRef detects delayed speaker echo, handles >10s queued audio without wraparound, and truncates cleanly", () => {
+		const env = new PlaybackEnvelopeRef();
+		const sr = 16_000;
+		// Build a 1s speech-like modulated buffer (100 bins of varying amplitude)
+		const modulated = new Float32Array(sr);
+		for (let bin = 0; bin < 100; bin++) {
+			const amp = bin % 5 === 0 ? 0.25 : bin % 3 === 0 ? 0.03 : 0.14;
+			modulated.fill(amp, bin * 160, (bin + 1) * 160);
+		}
+
+		// Schedule 1s at t=1.0s AND a far-future 10s segment at t=12.0s (would wrap a 4s ring buffer!)
+		env.pushPcm(modulated, sr, 1.0, 1.0);
+		env.pushPcm(new Float32Array(sr * 10).fill(0.05), sr, 12.0, 1.0);
+
+		// Active bins at t=1.0..2.0 must NOT be clobbered by future audio at t=12.0..22.0
+		assert.ok(env.readBin(100) > 0.2, `bin 100 should remain intact, got ${env.readBin(100)}`);
+		assert.equal(env.hasRecentPlayback(1.6), true);
+
+		// Mic receives a 120ms-delayed, 0.35x scaled copy of playback bins [118..147] at t=1.60s
+		const echoMic: number[] = [];
+		for (let b = 118; b < 148; b++) {
+			echoMic.push(env.readBin(b) * 0.35);
+		}
+		const echoCorr = env.maxCorrelationWithMic(echoMic, 1.6);
+		assert.ok(echoCorr >= BARGE_IN_ECHO_CORR_THRESHOLD, `expected high echo corr, got ${echoCorr}`);
+
+		// Uncorrelated user speech onset (even a sharp silence->voice step) stays safely below threshold
+		const userStepMic = Array.from({ length: 30 }, (_, i) => (i < 15 ? 0.01 : 0.3));
+		const userCorr = env.maxCorrelationWithMic(userStepMic, 1.6);
+		assert.ok(userCorr < BARGE_IN_ECHO_CORR_THRESHOLD, `expected user speech corr below threshold, got ${userCorr}`);
+		// Even near playback start edge (t=1.20s), a user step onset must not falsely trip echo blocker
+		const edgeCorr = env.maxCorrelationWithMic(userStepMic, 1.2);
+		assert.ok(edgeCorr < BARGE_IN_ECHO_CORR_THRESHOLD, `expected edge user onset corr below threshold, got ${edgeCorr}`);
+
+		// MicEnvelopeAccumulator carries samples across power-of-2 1024-sample frames with zero drift
+		// at 48 kHz, 44.1 kHz, and 16 kHz against 24 kHz TTS playback!
+		for (const micRate of [48_000, 44_100, 16_000]) {
+			const playEnv = new PlaybackEnvelopeRef();
+			const ttsRate = 24_000;
+			const ttsPcm = new Float32Array(ttsRate * 2);
+			for (let bin = 0; bin < 200; bin++) {
+				const amp = bin % 5 === 0 ? 0.25 : bin % 3 === 0 ? 0.03 : 0.14;
+				ttsPcm.fill(amp, bin * 240, (bin + 1) * 240);
+			}
+			playEnv.pushPcm(ttsPcm, ttsRate, 1.0, 1.0);
+
+			// Build 1.2s of mic echo delayed by 120ms (starts at t=1.12s) and slice into 1024-sample frames
+			const delaySec = 0.12;
+			const totalMicSamples = Math.floor(micRate * 1.2);
+			const micPcm = new Float32Array(totalMicSamples);
+			for (let i = 0; i < totalMicSamples; i++) {
+				const srcTime = i / micRate;
+				const srcBin = Math.floor(srcTime / 0.01);
+				const amp = (srcBin % 5 === 0 ? 0.25 : srcBin % 3 === 0 ? 0.03 : 0.14) * 0.22;
+				micPcm[i] = amp;
+			}
+			const acc = new MicEnvelopeAccumulator(20);
+			let checked = 0;
+			let blocked = 0;
+			for (let off = 0; off + 1024 <= micPcm.length; off += 1024) {
+				const bins = acc.pushFrame(micPcm.subarray(off, off + 1024), micRate);
+				const nowSec = 1.0 + delaySec + (off + 1024) / micRate;
+				if (bins.length >= 20) {
+					checked += 1;
+					const corr = playEnv.maxCorrelationWithMic(bins, nowSec);
+					if (corr >= BARGE_IN_ECHO_CORR_THRESHOLD) blocked += 1;
+				}
+			}
+			assert.ok(checked >= 15, `expected >=15 frames checked at ${micRate}Hz, got ${checked}`);
+			assert.equal(blocked, checked, `100% of 1024-sample echo frames must block at ${micRate}Hz (${blocked}/${checked})`);
+		}
+
+		// Sample-rate change resets MicEnvelopeAccumulator cleanly; non-finite sampleRate is safely ignored
+		const switchAcc = new MicEnvelopeAccumulator(20);
+		switchAcc.pushFrame(new Float32Array(1024).fill(0.1), Number.NaN);
+		assert.equal(switchAcc.bins.length, 0);
+		switchAcc.pushFrame(new Float32Array(1024).fill(0.1), 48_000);
+		assert.equal(switchAcc.bins.length, 2);
+		switchAcc.pushFrame(new Float32Array(320).fill(0.4), 16_000);
+		assert.equal(switchAcc.bins.length, 2);
+		assert.ok(Math.abs(switchAcc.bins[0]! - 0.4) < 1e-5);
+		env.pushPcm(new Float32Array(160).fill(0.2), Number.NaN, 1.0, 1.0);
+
+		// truncateFrom removes future bins at/after cut time AND prunes expired history without hasRecentPlayback
+		env.truncateFrom(1.5);
+		assert.ok(env.readBin(140) > 0);
+		assert.equal(env.readBin(150), 0);
+		assert.equal(env.readBin(1200), 0);
+		env.prune(10.0);
+		assert.equal(env.segmentCount, 0, "prune() must drop expired segments even without hasRecentPlayback()");
+
+		// Silent / gain=0 playback returns 0 correlation
+		env.reset();
+		env.pushPcm(modulated, sr, 2.0, 0);
+		assert.equal(env.hasRecentPlayback(2.6), false);
+		assert.equal(env.maxCorrelationWithMic(echoMic, 2.6), 0);
+	});
+
+	it("isConfirmedBargeInTranscript allows stop commands and new user words while rejecting speaker echo leaks", () => {
+		const recent = ["Tất cả các dịch vụ đều đang chạy bình thường rồi ạ."];
+
+		// Stop commands always confirm even if a word appeared in recent bot speech
+		assert.equal(isConfirmedBargeInTranscript("Dừng", ["Hệ thống đã dừng rồi"], false), true);
+		assert.equal(isConfirmedBargeInTranscript("Stop!", ["Don't stop now"], false), true);
+
+		// 1-2 word speaker echo leaks rejected on speakers, accepted on worn headset
+		assert.equal(isConfirmedBargeInTranscript("bình thường", recent, false), false);
+		assert.equal(isConfirmedBargeInTranscript("dịch vụ", recent, false), false);
+		assert.equal(isConfirmedBargeInTranscript("bình thường", recent, true), true);
+
+		// New 1-2 word user interruption accepted on speakers
+		assert.equal(isConfirmedBargeInTranscript("Khoan", recent, false), true);
+		assert.equal(isConfirmedBargeInTranscript("Xem log", recent, false), true);
+
+		// 3+ word pure echo rejected; echo prefix + new user words accepted
+		assert.equal(isConfirmedBargeInTranscript("đều đang chạy bình thường", recent, false), false);
+		assert.equal(isConfirmedBargeInTranscript("bình thường kiểm tra lại log đi", recent, false), true);
+
+		// Fillers & hallucinations always rejected
+		assert.equal(isConfirmedBargeInTranscript("ừm", recent, true), false);
+		assert.equal(isConfirmedBargeInTranscript("Thank you.", recent, true), false);
 	});
 });

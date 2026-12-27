@@ -202,28 +202,29 @@ describe("work.bots Chromium E2E", () => {
 		assert.equal(clicked, true);
 		await page.browser.wait(`document.querySelector("[data-bots-session-active]") !== null`);
 
-		// Bottom tab bar and desktop botHeader must NOT render inside mobile chat session
+		// Bottom tab bar, desktop botHeader, and obsolete Voice Dock must NOT render inside mobile chat session;
+		// both composer voice buttons (Dictate + Orb) must sit visible beside Send without spilling into More.
+		await page.browser.wait(`document.querySelector("[data-voice-controls]") !== null`);
 		const mobileSessionChecks = await page.browser.evaluate<{
 			hasBottomTabs: boolean;
 			hasDesktopHeader: boolean;
-			hasVoiceOrMore: boolean;
+			hasObsoleteDock: boolean;
+			hasDictateBtn: boolean;
+			hasOrbBtn: boolean;
 		}>(`({
 			hasBottomTabs: document.querySelector("[data-bots-mobile-tabs]") !== null,
 			hasDesktopHeader: document.querySelector("[data-bots-session-header]") !== null,
-			hasVoiceOrMore:
-				document.querySelector('button[aria-label="Voice"]') !== null ||
-				document.querySelector('button[aria-label="More"]') !== null,
+			hasObsoleteDock: document.querySelector("[data-bots-voice-dock]") !== null,
+			hasDictateBtn: document.querySelector("[data-voice-controls] [data-voice-dictate]") !== null,
+			hasOrbBtn: document.querySelector("[data-voice-controls] [data-voice-orb-btn]") !== null,
 		})`);
 		assert.equal(mobileSessionChecks.hasBottomTabs, false, "mobile bottom tabs must hide inside chat session");
 		assert.equal(mobileSessionChecks.hasDesktopHeader, false, "desktop botHeader must fold into TitleBar on phone");
-		assert.equal(mobileSessionChecks.hasVoiceOrMore, true, "Voice control should be reachable in mobile TitleBar");
+		assert.equal(mobileSessionChecks.hasObsoleteDock, false, "legacy BotVoiceDock must be removed");
+		assert.equal(mobileSessionChecks.hasDictateBtn, true, "composer dictate button must be visible on phone");
+		assert.equal(mobileSessionChecks.hasOrbBtn, true, "composer realtime voice orb must be visible on phone");
 
-		// Open Voice Dock on phone, then open BotPanel (all 5 tabs single-line) and press Back:
-		// Back must close BotPanel WITHOUT killing the active Voice Dock.
-		await page.browser.evaluate<void>(`(() => {
-			document.querySelector('button[aria-label="Voice"]')?.click();
-		})()`);
-		await page.browser.wait(`document.querySelector("[data-bots-voice-dock]") !== null`);
+		// Open BotPanel (all 5 tabs single-line) and press Back to close it cleanly.
 		await page.browser.evaluate<void>(`(() => {
 			document.querySelector('button[aria-label="Bot panel"]')?.click();
 		})()`);
@@ -231,29 +232,22 @@ describe("work.bots Chromium E2E", () => {
 		const phonePanelChecks = await page.browser.evaluate<{
 			tabCount: number;
 			maxTabHeight: number;
-			dockAlive: boolean;
 		}>(`(() => {
 			const tabs = Array.from(document.querySelectorAll('[data-bots-panel] [role="tab"]'));
 			const heights = tabs.map((t) => t.getBoundingClientRect().height);
 			return {
 				tabCount: tabs.length,
 				maxTabHeight: heights.length > 0 ? Math.max(...heights) : 0,
-				dockAlive: document.querySelector("[data-bots-voice-dock]") !== null,
 			};
 		})()`);
 		assert.equal(phonePanelChecks.tabCount, 5, "BotPanel should show all 5 tabs on phone");
 		assert.ok(phonePanelChecks.maxTabHeight <= 44, `tabs should stay single-line, got ${phonePanelChecks.maxTabHeight}px`);
-		assert.equal(phonePanelChecks.dockAlive, true, "opening BotPanel drawer on phone must keep Voice Dock alive");
 
 		await page.browser.evaluate<void>(`history.back()`);
 		await page.browser.wait(`document.querySelector("[data-bots-panel]") === null`);
-		const dockAfterBack = await page.browser.evaluate<boolean>(
-			`document.querySelector("[data-bots-voice-dock]") !== null`,
-		);
-		assert.equal(dockAfterBack, true, "Back closing BotPanel on phone must NOT kill active Voice Dock");
 	});
 
-	it("opens non-blocking Voice Dock, BotPanel Voice tab, Voice Picker modal, and dictates via mocked Web Speech", async () => {
+	it("renders composer voice controls beside Send, hides Orb on start screen, dictates into composer, and toggles Realtime Mute/Orb", async () => {
 		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
 		page = await openPage({ plugins: [ROOT], as: machineOwner, viewport: DESKTOP }, context);
 		await asOwner(page, async (ctx) => {
@@ -263,6 +257,15 @@ describe("work.bots Chromium E2E", () => {
 
 		await page.open(BOTS_HOME);
 		await page.browser.wait(`(document.body.textContent ?? "").includes("Voice Bot")`);
+
+		// On start/home screen (where.session === undefined): Dictate renders, Realtime Orb stays hidden
+		await page.browser.wait(`document.querySelector("[data-voice-controls] [data-voice-dictate]") !== null`);
+		const startScreenHasOrb = await page.browser.evaluate<boolean>(
+			`document.querySelector("[data-voice-controls] [data-voice-orb-btn]") !== null`,
+		);
+		assert.equal(startScreenHasOrb, false, "new-session start screen must hide Realtime Voice Orb");
+
+		// Open Voice Bot session
 		await page.browser.evaluate<void>(`(() => {
 			const btn = Array.from(document.querySelectorAll("button")).find((b) =>
 				(b.textContent ?? "").includes("Voice Bot"),
@@ -270,30 +273,36 @@ describe("work.bots Chromium E2E", () => {
 			btn?.click();
 		})()`);
 		await page.browser.wait(`document.querySelector("[data-bots-session-header]") !== null`);
+		await page.browser.wait(`document.querySelector("[data-voice-controls] [data-voice-orb-btn]") !== null`);
 
-		// First verify missing SpeechRecognition fallback in non-blocking Voice Dock
+		// Header must NOT have legacy Voice button, and no below line renders when idle
+		const idleChecks = await page.browser.evaluate<{
+			hasLegacyVoiceBtn: boolean;
+			hasBelowLine: boolean;
+		}>(`({
+			hasLegacyVoiceBtn: Array.from(document.querySelectorAll("[data-bots-session-header] button")).some(
+				(b) => (b.textContent ?? "").trim() === "Voice",
+			),
+			hasBelowLine: document.querySelector("[data-voice-below]") !== null,
+		})`);
+		assert.equal(idleChecks.hasLegacyVoiceBtn, false, "header must not render duplicate legacy Voice button");
+		assert.equal(idleChecks.hasBelowLine, false, "below voice status line must render null when idle");
+
+		// Missing SpeechRecognition fallback shows compact error right under composer in slot: "below"
 		await page.browser.evaluate<void>(`(() => {
 			window.SpeechRecognition = undefined;
 			window.webkitSpeechRecognition = undefined;
 		})()`);
-		await page.browser.evaluate<void>(`(() => {
-			const btn = Array.from(document.querySelectorAll("button")).find((b) =>
-				(b.textContent ?? "").trim() === "Voice",
-			);
-			btn?.click();
-		})()`);
-		await page.browser.wait(`document.querySelector("[data-bots-voice-dock]") !== null`);
-		const dockChecks = await page.browser.evaluate<{
-			hasHeader: boolean;
-			fallback: boolean;
-		}>(`({
-			hasHeader: document.querySelector("[data-bots-session-header]") !== null,
-			fallback: (document.querySelector("[data-bots-voice-dock]")?.textContent ?? "").includes("Browser dictation isn't available here"),
-		})`);
-		assert.equal(dockChecks.hasHeader, true, "Voice Dock must be non-blocking and keep session header visible");
-		assert.equal(dockChecks.fallback, true, "should render Electron fallback note");
+		await page.browser.click("[data-voice-controls] [data-voice-orb-btn]");
+		await page.browser.wait(`document.querySelector('[data-voice-below="error"]') !== null`);
+		const fallbackError = await page.browser.evaluate<string>(
+			`document.querySelector('[data-voice-below="error"]')?.textContent ?? ""`,
+		);
+		assert.ok(fallbackError.includes("Browser dictation isn't available here"), `unexpected error: ${fallbackError}`);
+		await page.browser.click('[data-voice-below="error"] button[aria-label="Dismiss"]');
+		await page.browser.wait(`document.querySelector("[data-voice-below]") === null`);
 
-		// Open BotPanel -> Voice tab while Voice Dock stays alive, open & close Voice Picker carousel
+		// BotPanel -> Voice tab renders cleanly without obsolete checkboxes, and opens Voice Picker modal with VoiceOrb
 		await page.browser.evaluate<void>(`(() => {
 			const btn = Array.from(document.querySelectorAll("button")).find((b) =>
 				(b.textContent ?? "").includes("Bot panel"),
@@ -308,12 +317,11 @@ describe("work.bots Chromium E2E", () => {
 			tab?.click();
 		})()`);
 		await page.browser.wait(`document.querySelector("[data-bots-voice-settings]") !== null`);
-		const dockStillAlive = await page.browser.evaluate<boolean>(
-			`document.querySelector("[data-bots-voice-dock]") !== null`,
+		const checkboxCount = await page.browser.evaluate<number>(
+			`document.querySelectorAll('[data-bots-voice-settings] input[type="checkbox"]').length`,
 		);
-		assert.equal(dockStillAlive, true, "opening BotPanel Voice tab must NOT kill active Voice Dock");
+		assert.equal(checkboxCount, 0, "obsolete handsFree/autoRead checkboxes must be removed");
 
-		// Open Voice Picker carousel modal via Change button, verify animated VoiceOrb (no Bloub), and close cleanly
 		await page.browser.evaluate<void>(`(() => {
 			const btn = Array.from(document.querySelectorAll("[data-bots-voice-settings] button")).find((b) =>
 				(b.textContent ?? "").trim() === "Change",
@@ -325,34 +333,12 @@ describe("work.bots Chromium E2E", () => {
 			`document.querySelector("[data-bots-voice-picker] [data-bots-voice-orb]") !== null`,
 		);
 		assert.equal(orbPresent, true, "Voice Picker modal should render animated color VoiceOrb");
-		await page.browser.evaluate<void>(`(() => {
-			document.querySelector('[data-bots-voice-picker] button[aria-label="Close"]')?.click();
-		})()`);
+		await page.browser.click('[data-bots-voice-picker] button[aria-label="Close"]');
 		await page.browser.wait(`document.querySelector("[data-bots-voice-picker]") === null`);
 
-		// Open Voice Transcript sidebar during an active call and verify it renders live
+		// Install deterministic mock webkitSpeechRecognition
 		await page.browser.evaluate<void>(`(() => {
-			document.querySelector('[data-bots-voice-dock] button[aria-label="Voice transcript"]')?.click();
-		})()`);
-		await page.browser.wait(`document.querySelector("[data-bots-voice-transcript]") !== null`);
-		await page.browser.evaluate<void>(`(() => {
-			document.querySelector('[data-bots-voice-transcript]')?.closest("aside")?.querySelector('button[aria-label="Close"]')?.click();
-		})()`);
-		await page.browser.wait(`document.querySelector("[data-bots-voice-transcript]") === null`);
-
-		// Disable hands-free auto-send so we can inspect the final caption directly
-		await page.browser.evaluate<void>(`(() => {
-			const cb = document.querySelector('[data-bots-voice-settings] input[type="checkbox"]');
-			if (cb && cb.checked) cb.click();
-		})()`);
-
-		// End call, install deterministic mock webkitSpeechRecognition, and reopen Voice Dock
-		await page.browser.evaluate<void>(`(() => {
-			document.querySelector('[data-bots-voice-dock] button[aria-label="End call"]')?.click();
-		})()`);
-		await page.browser.wait(`document.querySelector("[data-bots-voice-dock]") === null`);
-
-		await page.browser.evaluate<void>(`(() => {
+			window.__mockRecCount = 0;
 			class MockSpeechRecognition {
 				lang = "vi-VN";
 				continuous = false;
@@ -361,6 +347,7 @@ describe("work.bots Chromium E2E", () => {
 				onerror = null;
 				onend = null;
 				start() {
+					window.__mockRecCount += 1;
 					window.__mockRec = this;
 				}
 				stop() {
@@ -372,27 +359,18 @@ describe("work.bots Chromium E2E", () => {
 			window.webkitSpeechRecognition = MockSpeechRecognition;
 		})()`);
 
-		await page.browser.evaluate<void>(`(() => {
-			const btn = Array.from(document.querySelectorAll("button")).find((b) =>
-				(b.textContent ?? "").trim() === "Voice",
-			);
-			btn?.click();
-		})()`);
-		await page.browser.wait(`document.querySelector("[data-bots-voice-dock]") !== null`);
-
-		// Start speaking and emit 2 cumulative onresult events to verify zero text duplication
-		await page.browser.evaluate<void>(`(() => {
-			document.querySelector('[data-bots-voice-dock] button[aria-label="Start speaking"]')?.click();
-		})()`);
+		// 1. Dictate-to-composer: shows live interim caption in slot: "below" and inserts final text into composer
+		await page.browser.click("[data-voice-controls] [data-voice-dictate]");
 		await page.browser.wait(`Boolean(window.__mockRec)`);
 		await page.browser.evaluate<void>(`(() => {
 			const rec = window.__mockRec;
 			rec.onresult?.({
-				results: {
-					length: 1,
-					0: { isFinal: true, 0: { transcript: "Xin chao" } },
-				},
+				results: { length: 1, 0: { isFinal: false, 0: { transcript: "Xin chao" } } },
 			});
+		})()`);
+		await page.browser.wait(`(document.querySelector("[data-voice-caption]")?.textContent ?? "").includes("Xin chao")`);
+		await page.browser.evaluate<void>(`(() => {
+			const rec = window.__mockRec;
 			rec.onresult?.({
 				results: {
 					length: 2,
@@ -402,15 +380,20 @@ describe("work.bots Chromium E2E", () => {
 			});
 			rec.onend?.();
 		})()`);
+		await page.browser.wait(`(document.querySelector("[data-composer-field]")?.textContent ?? "").includes("Xin chao Jarvis")`);
+		await page.browser.wait(`document.querySelector("[data-voice-below]") === null`);
 
-		await page.browser.wait(
-			`(document.querySelector("[data-bots-voice-caption]")?.textContent ?? "").trim() === "Xin chao Jarvis"`,
-		);
-
-		// Verify collapse / expand toggle works cleanly
-		await page.browser.evaluate<void>(`(() => {
-			document.querySelector('[data-bots-voice-dock] button[aria-label="Minimize call"]')?.click();
-		})()`);
-		await page.browser.wait(`document.querySelector('[data-bots-voice-dock][data-mode="collapsed"]') !== null`);
+		// 2. Realtime Orb: activates Orb + switches left Mic to Mute, toggles Mute, and stops cleanly with zero auto-restart
+		await page.browser.click("[data-voice-controls] [data-voice-orb-btn]");
+		await page.browser.wait(`document.querySelector('[data-voice-orb-btn="on"]') !== null`);
+		await page.browser.wait(`document.querySelector('[data-voice-mute="off"]') !== null`);
+		await page.browser.click('[data-voice-controls] [data-voice-mute="off"]');
+		await page.browser.wait(`document.querySelector('[data-voice-mute="on"]') !== null`);
+		await page.browser.click('[data-voice-controls] [data-voice-orb-btn="on"]');
+		await page.browser.wait(`document.querySelector('[data-voice-orb-btn="off"]') !== null`);
+		const countAfterStop = await page.browser.evaluate<number>(`window.__mockRecCount`);
+		await new Promise((r) => setTimeout(r, 350));
+		const countLater = await page.browser.evaluate<number>(`window.__mockRecCount`);
+		assert.equal(countLater, countAfterStop, "stopping Realtime Voice must never auto-restart listening");
 	});
 });

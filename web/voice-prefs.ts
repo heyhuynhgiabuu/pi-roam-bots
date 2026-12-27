@@ -33,11 +33,9 @@ export type VoiceStatus = {
 
 export type VoicePreferences = {
 	readonly lang: VoiceLang;
-	readonly handsFree: boolean;
-	readonly autoRead: boolean;
 	readonly volume: number; // clamped 0..1
 	readonly micDeviceId: string; // "" = system default
-	readonly voiceId: string; // "" = server default
+	readonly voiceId: string; // per-session override -> global default -> "" (server default)
 };
 
 export type AudioInputDevice = {
@@ -46,10 +44,9 @@ export type AudioInputDevice = {
 };
 
 const LANG_KEY = "work.bots.voice.lang";
-const HANDS_FREE_KEY = "work.bots.voice.handsFree";
-const AUTO_READ_KEY = "work.bots.voice.autoRead";
 const VOLUME_KEY = "work.bots.voice.volume";
 const MIC_DEVICE_KEY = "work.bots.voice.micDeviceId";
+const DEFAULT_VOICE_KEY = "work.bots.voice.defaultVoice";
 const PREFS_EVENT = "work.bots.voice.prefs";
 
 function voiceChoiceKey(session: SessionId): string {
@@ -61,19 +58,18 @@ export function clampVolume(value: number): number {
 	return Math.max(0, Math.min(1, value));
 }
 
-function readPrefs(session: SessionId): VoicePreferences {
+function readPrefs(session?: SessionId): VoicePreferences {
 	try {
 		const rawLang = localStorage.getItem(LANG_KEY);
 		const lang: VoiceLang = rawLang === "en-US" ? "en-US" : "vi-VN";
-		const handsFree = localStorage.getItem(HANDS_FREE_KEY) !== "0";
-		const autoRead = localStorage.getItem(AUTO_READ_KEY) !== "0";
 		const rawVol = localStorage.getItem(VOLUME_KEY);
 		const volume = rawVol === null ? 1 : clampVolume(Number(rawVol));
 		const micDeviceId = localStorage.getItem(MIC_DEVICE_KEY) ?? "";
-		const voiceId = localStorage.getItem(voiceChoiceKey(session)) ?? "";
-		return { lang, handsFree, autoRead, volume, micDeviceId, voiceId };
+		const globalVoice = localStorage.getItem(DEFAULT_VOICE_KEY) ?? "";
+		const sessionVoice = session !== undefined ? (localStorage.getItem(voiceChoiceKey(session)) ?? "") : "";
+		return { lang, volume, micDeviceId, voiceId: sessionVoice || globalVoice };
 	} catch {
-		return { lang: "vi-VN", handsFree: true, autoRead: true, volume: 1, micDeviceId: "", voiceId: "" };
+		return { lang: "vi-VN", volume: 1, micDeviceId: "", voiceId: "" };
 	}
 }
 
@@ -83,7 +79,7 @@ function broadcastPrefs(): void {
 	}
 }
 
-export function useVoicePreferences(session: SessionId) {
+export function useVoicePreferences(session?: SessionId) {
 	const [prefs, setPrefs] = useState<VoicePreferences>(() => readPrefs(session));
 
 	useEffect(() => {
@@ -101,11 +97,12 @@ export function useVoicePreferences(session: SessionId) {
 		(patch: Partial<VoicePreferences>) => {
 			try {
 				if (patch.lang !== undefined) localStorage.setItem(LANG_KEY, patch.lang);
-				if (patch.handsFree !== undefined) localStorage.setItem(HANDS_FREE_KEY, patch.handsFree ? "1" : "0");
-				if (patch.autoRead !== undefined) localStorage.setItem(AUTO_READ_KEY, patch.autoRead ? "1" : "0");
 				if (patch.volume !== undefined) localStorage.setItem(VOLUME_KEY, String(clampVolume(patch.volume)));
 				if (patch.micDeviceId !== undefined) localStorage.setItem(MIC_DEVICE_KEY, patch.micDeviceId);
-				if (patch.voiceId !== undefined) localStorage.setItem(voiceChoiceKey(session), patch.voiceId);
+				if (patch.voiceId !== undefined) {
+					if (session !== undefined) localStorage.setItem(voiceChoiceKey(session), patch.voiceId);
+					else localStorage.setItem(DEFAULT_VOICE_KEY, patch.voiceId);
+				}
 			} catch {
 				// Ignore private-mode storage errors.
 			}

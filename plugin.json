@@ -4,5 +4,15 @@
 	"version": "0.1.0",
 	"title": "Bots",
 	"description": "Personal and work bots app with animated Bloub SVG mascots.",
-	"requires": ["pi.chrome", "pi.coding", "pi.home", "pi.prompt", "pi.sessions", "pi.things"]
+	"requires": [
+		"pi.chrome",
+		"pi.coding",
+		"pi.harness",
+		"pi.home",
+		"pi.preferences",
+		"pi.prompt",
+		"pi.sessions",
+		"pi.things",
+		"pi.transcript"
+	]
 }

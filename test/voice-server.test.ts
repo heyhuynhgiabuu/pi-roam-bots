@@ -308,4 +308,96 @@ describe("voice-server SSRF & HTTP proxy", () => {
 		assert.equal(rate48k.headers.get("X-Sample-Rate"), "48000");
 		await rate48k.arrayBuffer();
 	});
+
+	it("reserves STT slot 2 for final transcriptions and skips overlapping partial=1 requests", async () => {
+		let releaseFirstPartial: (() => void) | undefined;
+		let firstPartialArrived: (() => void) | undefined;
+		const firstPartialStarted = new Promise<void>((resolve) => {
+			firstPartialArrived = resolve;
+		});
+		const seenPartials: boolean[] = [];
+
+		mockUpstream = createServer((req, res) => {
+			if (req.url === "/v1/audio/transcriptions" && req.method === "POST") {
+				const chunks: Buffer[] = [];
+				req.on("data", (c: Buffer) => chunks.push(c));
+				req.on("end", () => {
+					const body = Buffer.concat(chunks).toString("latin1");
+					const isPartial = body.includes('name="partial"\r\n\r\n1');
+					seenPartials.push(isPartial);
+					if (isPartial && releaseFirstPartial === undefined) {
+						releaseFirstPartial = () => {
+							res.writeHead(200, { "Content-Type": "application/json" });
+							res.end(JSON.stringify({ text: "Xin chao" }));
+						};
+						firstPartialArrived?.();
+						return;
+					}
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ text: isPartial ? "partial-2" : "Xin chao Jarvis final" }));
+				});
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ ok: true }));
+		});
+		await new Promise<void>((resolve) => mockUpstream!.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockUpstream.address() as AddressInfo).port;
+		process.env.WORK_BOTS_STT_URL = `http://127.0.0.1:${mockPort}`;
+		process.env.WORK_BOTS_STT_MODEL = "nativ-community/cohere-transcribe-2.0-8bit";
+
+		server = await testServer({ plugins: [ROOT] }, context);
+		const owner = await machineOwner(server, context);
+		const issued = await server.host.root(
+			async (ctx) =>
+				(await ctx.get(SignIns, {})).issue(
+					{
+						person: owner.person,
+						name: owner.name,
+						provider: "test",
+						subject: owner.person,
+						label: "stt lane test",
+						kind: "browser",
+					},
+					ctx,
+				),
+			context,
+		);
+		const origin = `http://127.0.0.1:${server.port}`;
+		const authHeaders = { Authorization: `Bearer ${issued.token}`, Origin: origin, "Content-Type": "audio/wav" };
+		const wav = encodeWav16kMono([new Float32Array(1600)], 16_000);
+
+		// 1. Start slow partial=1 (occupies slot 1)
+		const p1Promise = fetch(`${origin}${VOICE_STT_PATH}?lang=vi&partial=1`, {
+			method: "POST",
+			headers: authHeaders,
+			body: wav.slice(),
+		});
+		await firstPartialStarted;
+
+		// 2. Second overlapping partial=1 is immediately skipped with HTTP 200 { text: "", skipped: true }
+		const p2Res = await fetch(`${origin}${VOICE_STT_PATH}?lang=vi&partial=1`, {
+			method: "POST",
+			headers: authHeaders,
+			body: wav.slice(),
+		});
+		assert.equal(p2Res.status, 200);
+		assert.deepEqual(await p2Res.json(), { text: "", skipped: true });
+
+		// 3. Final request (and invalid partial=2) still succeeds in reserved slot 2 without 429
+		const finalRes = await fetch(`${origin}${VOICE_STT_PATH}?lang=vi&partial=2`, {
+			method: "POST",
+			headers: authHeaders,
+			body: wav.slice(),
+		});
+		assert.equal(finalRes.status, 200);
+		assert.deepEqual(await finalRes.json(), { text: "Xin chao Jarvis final" });
+
+		// Release first partial and verify it completes cleanly
+		releaseFirstPartial?.();
+		const p1Res = await p1Promise;
+		assert.equal(p1Res.status, 200);
+		assert.deepEqual(await p1Res.json(), { text: "Xin chao" });
+		assert.deepEqual(seenPartials, [true, false]);
+	});
 });

@@ -3,18 +3,14 @@ import type { SelectionRow, SessionId, ThingId } from "@earendil-works/pi-roam/v
 import { DockToRightIcon, useMessages } from "@earendil-works/pi-roam/v1/web";
 import { TitleBarItem, TitleBarTitle } from "@earendil-works/pi-roam/v1/web/chrome";
 import { SessionFrame } from "@earendil-works/pi-roam/v1/web/coding";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { messages } from "../messages.ts";
 import { BotMascot } from "./bot-mascot.tsx";
 import { BotPanel } from "./bot-panel.tsx";
 import type { BotItem } from "./bots-data.ts";
 import styles from "./bots.module.css";
-import { BotVoiceDock, VoiceSummaryCard } from "./voice-dock.tsx";
-import type { CallSummary } from "./voice-engine.ts";
-import { MicGlyph } from "./voice-icons.tsx";
 import { VoicePickerModal } from "./voice-picker-modal.tsx";
 import { useAudioInputs, useVoicePreferences, useVoiceStatus } from "./voice-prefs.ts";
-import { VoiceTranscriptPanel } from "./voice-transcript-panel.tsx";
 
 export function BotSessionView({
 	session,
@@ -23,12 +19,7 @@ export function BotSessionView({
 	automations,
 	narrow,
 	panelOpen,
-	transcriptOpen,
-	voiceOpen,
 	onTogglePanel,
-	onOpenTranscript,
-	onCloseTranscript,
-	onToggleVoice,
 	onOpenSettings,
 	onPromote,
 	onDuplicate,
@@ -41,12 +32,7 @@ export function BotSessionView({
 	readonly automations: readonly SelectionRow<ThingId>[];
 	readonly narrow: boolean;
 	readonly panelOpen: boolean;
-	readonly transcriptOpen: boolean;
-	readonly voiceOpen: boolean;
 	readonly onTogglePanel: () => void;
-	readonly onOpenTranscript: () => void;
-	readonly onCloseTranscript: () => void;
-	readonly onToggleVoice: () => void;
 	readonly onOpenSettings: () => void;
 	readonly onPromote: () => void;
 	readonly onDuplicate: (bot: BotItem) => Promise<void>;
@@ -56,66 +42,10 @@ export function BotSessionView({
 	const { t } = useMessages(messages);
 	const { prefs, updatePrefs } = useVoicePreferences(session);
 	const voiceStatus = useVoiceStatus();
-	const { devices: audioInputs, refresh: refreshAudioInputs } = useAudioInputs();
+	const { devices: audioInputs } = useAudioInputs();
 	const [pickerOpen, setPickerOpen] = useState(false);
-	const [liveCallSummary, setLiveCallSummary] = useState<CallSummary | undefined>(undefined);
-	const [lastCallSummary, setLastCallSummary] = useState<CallSummary | undefined>(undefined);
-
-	const liveSummaryRef = useRef<CallSummary | undefined>(undefined);
-	liveSummaryRef.current = liveCallSummary;
-	const prevVoiceOpenRef = useRef(voiceOpen);
-
-	// Sync call start & header-toggle call end so live transcript never freezes or drops summary.
-	useEffect(() => {
-		const prev = prevVoiceOpenRef.current;
-		prevVoiceOpenRef.current = voiceOpen;
-		if (!prev && voiceOpen) {
-			const fresh: CallSummary = { startedAt: Date.now(), durationSec: 0, entries: [] };
-			liveSummaryRef.current = fresh;
-			setLiveCallSummary(fresh);
-		} else if (prev && !voiceOpen) {
-			const current = liveSummaryRef.current;
-			if (current !== undefined && current.entries.length > 0) {
-				const finalized: CallSummary = {
-					...current,
-					durationSec: Math.max(0, Math.floor((Date.now() - current.startedAt) / 1000)),
-				};
-				setLastCallSummary(finalized);
-			}
-			liveSummaryRef.current = undefined;
-			setLiveCallSummary(undefined);
-		}
-	}, [voiceOpen]);
 
 	const botName = bot?.name ?? sessionName;
-
-	const handleLiveSummaryChange = useCallback((summary: CallSummary) => {
-		liveSummaryRef.current = summary;
-		setLiveCallSummary(summary);
-	}, []);
-
-	const handleVoiceEnd = useCallback(
-		(summary: CallSummary) => {
-			if (summary.entries.length > 0) {
-				setLastCallSummary(summary);
-			}
-			liveSummaryRef.current = undefined;
-			setLiveCallSummary(undefined);
-			onToggleVoice();
-		},
-		[onToggleVoice],
-	);
-
-	const handleOpenLiveTranscript = useCallback(
-		(summary: CallSummary) => {
-			liveSummaryRef.current = summary;
-			setLiveCallSummary(summary);
-			onOpenTranscript();
-		},
-		[onOpenTranscript],
-	);
-
-	const activeSummary = voiceOpen ? liveCallSummary : lastCallSummary;
 
 	return (
 		<div className={styles.botViewRoot} data-bots-session-active="">
@@ -129,17 +59,6 @@ export function BotSessionView({
 						}
 						title={botName}
 					/>
-					<TitleBarItem id="work.bots.voice">
-						<button
-							aria-label={t("voiceMode")}
-							aria-pressed={voiceOpen}
-							className={voiceOpen ? styles.iconBtnActive : styles.iconBtn}
-							onClick={onToggleVoice}
-							type="button"
-						>
-							<MicGlyph />
-						</button>
-					</TitleBarItem>
 					{bot !== undefined ? (
 						<TitleBarItem id="work.bots.panel">
 							<button
@@ -184,16 +103,6 @@ export function BotSessionView({
 						</span>
 					</button>
 					<div className={styles.botHeaderActions}>
-						<button
-							aria-expanded={voiceOpen}
-							aria-pressed={voiceOpen}
-							className={voiceOpen ? styles.panelToggleActive : styles.panelToggle}
-							onClick={onToggleVoice}
-							type="button"
-						>
-							<MicGlyph />
-							<span>{t("voiceMode")}</span>
-						</button>
 						{bot !== undefined ? (
 							<button
 								aria-expanded={panelOpen}
@@ -215,36 +124,10 @@ export function BotSessionView({
 			)}
 
 			<div className={styles.botViewBody}>
-				<div
-					className={styles.sessionFrameWrap}
-					data-bots-voice-active={voiceOpen ? "1" : undefined}
-				>
+				<div className={styles.sessionFrameWrap}>
 					<div className={styles.sessionFrameInner}>
 						<SessionFrame key={session} session={session} />
 					</div>
-					{voiceOpen ? (
-						<BotVoiceDock
-							bot={bot}
-							narrow={narrow}
-							onAudioPermissionGranted={refreshAudioInputs}
-							onEnd={handleVoiceEnd}
-							onLiveSummaryChange={handleLiveSummaryChange}
-							onOpenTranscript={handleOpenLiveTranscript}
-							onOpenVoicePicker={() => setPickerOpen(true)}
-							prefs={prefs}
-							session={session}
-							sessionName={sessionName}
-							status={voiceStatus}
-						/>
-					) : (
-						lastCallSummary !== undefined && (
-							<VoiceSummaryCard
-								onDismiss={() => setLastCallSummary(undefined)}
-								onOpen={onOpenTranscript}
-								summary={lastCallSummary}
-							/>
-						)
-					)}
 				</div>
 
 				{bot !== undefined && panelOpen && (
@@ -263,16 +146,6 @@ export function BotSessionView({
 						onUpdateVoicePrefs={updatePrefs}
 						voicePrefs={prefs}
 						voiceStatus={voiceStatus}
-					/>
-				)}
-
-				{transcriptOpen && activeSummary !== undefined && (
-					<VoiceTranscriptPanel
-						botName={botName}
-						callActive={voiceOpen && activeSummary === liveCallSummary}
-						narrow={narrow}
-						onClose={onCloseTranscript}
-						summary={activeSummary}
 					/>
 				)}
 			</div>

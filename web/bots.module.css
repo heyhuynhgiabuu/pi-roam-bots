@@ -481,10 +481,6 @@
 }
 /* Collapse SessionFrame's duplicate PlacedSessionFrame header inside BotsApp. */
 .sessionFrameWrap :global([data-coding-session-header]) { display: none; }
-/* Prevent double bottom safe-area gap above the non-blocking voice dock on phone. */
-.sessionFrameWrap[data-bots-voice-active="1"] .sessionFrameInner :global([data-main-foot]) {
-	padding-block-end: 0;
-}
 .botPanel {
 	inline-size: 21rem;
 	flex-shrink: 0;
@@ -750,312 +746,134 @@
 	background: var(--semantic-color-background-fill-ghost-neutral-active);
 	color: var(--semantic-color-text-primary);
 }
-.voiceDock,
-.voiceDockCollapsed {
+/* Composer voice controls beside Send (controls slot) & compact single-line live caption (below slot) */
+.composerVoiceControl {
 	position: relative;
-	flex-shrink: 0;
-	display: flex;
-	flex-direction: column;
-	margin: 0 0.75rem calc(0.625rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-	border-radius: var(--semantic-dimension-radius-large);
-	background: var(--semantic-color-background-surface);
-	color: var(--semantic-color-text-primary);
+	display: inline-flex;
+	align-items: center;
+	gap: 0.125rem;
+}
+.composerVoiceBtn,
+.composerVoiceMute,
+.composerVoiceDictateActive {
+	position: relative;
+}
+.composerVoiceMute[aria-pressed="true"] {
+	color: var(--semantic-color-text-negative);
+}
+.composerVoiceDictateActive {
+	color: var(--semantic-color-background-fill-primary-information);
+}
+.composerVoiceDot {
+	position: absolute;
+	inset-block-start: 4px;
+	inset-inline-end: 4px;
+	inline-size: 7px;
+	block-size: 7px;
+	border-radius: 50%;
+	background: var(--semantic-color-text-negative);
+	pointer-events: none;
+}
+.composerVoiceOrb {
+	--level: 0;
+	--orb: #7b8cff;
+	display: block;
+	inline-size: 18px;
+	block-size: 18px;
+	border-radius: 50%;
+	background: radial-gradient(
+		circle at 35% 30%,
+		#fff 0%,
+		var(--orb) 55%,
+		color-mix(in srgb, var(--orb) 60%, #000) 100%
+	);
+	box-shadow: 0 0 calc(3px + var(--level) * 14px) color-mix(in srgb, var(--orb) 70%, transparent);
+	transform: scale(calc(1 + var(--level) * 0.45));
+	transition: transform 70ms linear, box-shadow 70ms linear, opacity 180ms ease, background 260ms ease;
+}
+.composerVoiceOrb[data-active="0"] {
+	opacity: 0.62;
+	box-shadow: 0 0 3px color-mix(in srgb, var(--orb) 35%, transparent);
+}
+.composerVoiceBtn:hover .composerVoiceOrb[data-active="0"] {
+	opacity: 0.92;
+}
+.composerVoiceOrb[data-phase="listening"] {
+	animation: composerOrbBreathe 2.4s ease-in-out infinite;
+}
+.composerVoiceOrb[data-phase="hearing"] {
+	--orb: #2fb36b;
+}
+.composerVoiceOrb[data-phase="transcribing"] {
+	--orb: #38bdf8;
+	animation: composerOrbBreathe 1s ease-in-out infinite;
+}
+.composerVoiceOrb[data-phase="thinking"],
+.composerVoiceOrb[data-phase="working"] {
+	--orb: #e0a020;
+	background: conic-gradient(from 0deg, var(--orb), #fff, var(--orb));
+	animation: composerOrbSpin 1.2s linear infinite;
+}
+.composerVoiceOrb[data-phase="speaking"] {
+	--orb: #a26bff;
+}
+.composerVoiceOrb[data-phase="error"] {
+	--orb: #d04040;
+}
+@keyframes composerOrbBreathe {
+	50% { transform: scale(0.86); opacity: 0.78; }
+}
+@keyframes composerOrbSpin {
+	to { transform: rotate(1turn); }
+}
+
+.composerVoiceBelow,
+.composerVoiceBelowError {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.4rem;
+	max-inline-size: min(100%, 34rem);
+	padding: 0.125rem 0.5rem;
+	font: var(--semantic-typography-ui-tertiary);
+	white-space: nowrap;
 	overflow: hidden;
 }
-.voiceDockGlow {
-	position: absolute;
-	inset-inline: 10%;
-	inset-block-end: -2.25rem;
-	block-size: 4.5rem;
-	border-radius: 999px;
-	background: var(--semantic-color-background-fill-primary-information);
-	filter: blur(28px);
-	opacity: 0.14;
-	pointer-events: none;
-	transition: opacity 150ms ease, transform 150ms ease;
+.composerVoiceBelow {
+	color: var(--semantic-color-text-secondary);
 }
-.voiceDock[data-phase="listening"] .voiceDockGlow { opacity: 0.32; }
-.voiceDock[data-phase="listening"][data-level="1"] .voiceDockGlow { opacity: 0.42; transform: scaleX(1.05); }
-.voiceDock[data-phase="listening"][data-level="2"] .voiceDockGlow { opacity: 0.56; transform: scaleX(1.12); }
-.voiceDock[data-phase="listening"][data-level="3"] .voiceDockGlow { opacity: 0.72; transform: scaleX(1.2); }
-.voiceDock[data-phase="speaking"] .voiceDockGlow {
-	opacity: 0.45;
-	animation: callPulse 1.5s ease-in-out infinite;
+.composerVoiceBelowError {
+	color: var(--semantic-color-text-negative);
 }
-.voiceDockBar {
-	position: relative;
-	z-index: 1;
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: 0.5rem;
-	padding: 0.5rem 0.75rem;
+.composerVoiceBelowDot {
+	inline-size: 6px;
+	block-size: 6px;
+	border-radius: 50%;
 	flex-shrink: 0;
+	background: #7b8cff;
 }
-.voiceDockIdentity {
-	display: flex;
-	align-items: center;
-	gap: 0.5rem;
-	min-inline-size: 0;
-}
-.voiceDockName {
-	font: var(--semantic-typography-ui-secondary);
-	color: var(--semantic-color-text-primary);
+.composerVoiceBelowDot[data-phase="hearing"] { background: #2fb36b; }
+.composerVoiceBelowDot[data-phase="transcribing"] { background: #38bdf8; }
+.composerVoiceBelowText {
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
-.voiceDockTimer {
-	font: var(--semantic-typography-code-secondary);
-	color: var(--semantic-color-text-secondary);
+.composerVoiceBelowAction {
 	flex-shrink: 0;
-}
-.eqBars {
-	display: inline-flex;
-	align-items: center;
-	gap: 0.125rem;
-	block-size: 0.875rem;
-	flex-shrink: 0;
-}
-.eqBars i {
-	display: block;
-	inline-size: 0.125rem;
-	block-size: 0.375rem;
-	border-radius: 999px;
-	background: var(--semantic-color-icon-secondary);
-}
-.eqBars[data-active="1"] i {
-	background: var(--semantic-color-background-fill-primary-information);
-	animation: eqBounce 0.9s ease-in-out infinite;
-}
-.eqBars[data-active="1"] i:nth-child(2) { animation-delay: 0.18s; }
-.eqBars[data-active="1"] i:nth-child(3) { animation-delay: 0.36s; }
-@keyframes eqBounce {
-	0%, 100% { block-size: 0.3125rem; }
-	50% { block-size: 0.875rem; }
-}
-.voiceDockControls {
-	display: flex;
-	align-items: center;
-	gap: 0.25rem;
-	flex-shrink: 0;
-}
-.voiceCtrlBtn,
-.voiceCtrlBtnMuted {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	inline-size: 2rem;
-	block-size: 2rem;
-	padding: 0;
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-	border-radius: 999px;
-	background: var(--semantic-color-background-canvas);
-	color: var(--semantic-color-text-primary);
+	padding: 0.125rem 0.375rem;
+	border: var(--semantic-dimension-border-width-small) solid currentColor;
+	border-radius: var(--semantic-dimension-radius-small);
+	background: transparent;
+	color: inherit;
+	font: inherit;
 	cursor: pointer;
 }
-.voiceCtrlBtn:hover { background: var(--semantic-color-background-fill-ghost-neutral-hover); }
-.voiceCtrlBtnMuted {
-	border-color: var(--semantic-color-border-primary);
-	background: var(--semantic-color-background-fill-ghost-neutral-active);
-	color: var(--semantic-color-text-negative);
-}
-.voiceChipBtn {
-	padding: 0.25rem 0.625rem;
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-	border-radius: 999px;
-	background: var(--semantic-color-background-canvas);
-	color: var(--semantic-color-text-secondary);
-	font: var(--semantic-typography-ui-tertiary);
-	cursor: pointer;
-	white-space: nowrap;
-}
-.voiceChipBtn:hover { color: var(--semantic-color-text-primary); border-color: var(--semantic-color-border-primary); }
-.voiceEndPill {
-	display: inline-flex;
-	align-items: center;
-	gap: 0.25rem;
-	padding: 0.25rem 0.625rem;
-	border: none;
-	border-radius: 999px;
-	background: var(--semantic-color-background-fill-primary-negative);
-	color: var(--semantic-color-text-on-primary-fill);
-	font: var(--semantic-typography-ui-tertiary);
-	cursor: pointer;
-}
-.voiceDockBody {
-	position: relative;
-	z-index: 1;
-	display: flex;
-	flex-direction: column;
-	gap: 0.625rem;
-	padding: 0.25rem 0.875rem 0.75rem;
-}
-.voiceDockCaption {
-	margin: 0;
-	color: var(--semantic-color-text-secondary);
-	font: var(--semantic-typography-ui-secondary);
-	line-height: 1.4;
-	display: -webkit-box;
-	-webkit-line-clamp: 3;
-	-webkit-box-orient: vertical;
-	overflow: hidden;
-}
-.voiceDockFoot { display: flex; align-items: center; gap: 0.5rem; }
-.voiceActionPill,
-.voiceActionPillListening,
-.voiceActionPillInterrupt {
-	display: inline-flex;
-	align-items: center;
-	gap: 0.375rem;
-	padding: 0.375rem 0.875rem;
-	border: none;
-	border-radius: 999px;
-	background: var(--semantic-color-background-fill-primary);
-	color: var(--semantic-color-text-on-primary-fill);
-	font: var(--semantic-typography-ui-tertiary);
-	cursor: pointer;
-}
-.voiceActionPill:disabled { opacity: 0.45; cursor: not-allowed; }
-.voiceActionPillListening {
-	background: var(--semantic-color-background-fill-primary-information);
-	color: var(--semantic-color-text-on-primary-fill);
-}
-.voiceActionPillInterrupt {
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-primary);
-	background: var(--semantic-color-background-fill-ghost-neutral-active);
-	color: var(--semantic-color-text-primary);
-}
-.voiceDockNotice { color: var(--semantic-color-text-secondary); font: var(--semantic-typography-ui-tertiary); }
 
-/* Mobile expanded full-screen stage (opt-in) */
-.voiceExpandedOverlay {
-	position: fixed;
-	inset: 0;
-	z-index: 60;
-	display: flex;
-	background: var(--semantic-color-background-canvas);
-}
-.voiceExpandedStage {
+.voiceSettingsPane {
 	display: flex;
 	flex-direction: column;
-	inline-size: 100%;
-	block-size: 100dvh;
-	padding-block-start: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
-	background: var(--semantic-color-background-canvas);
-	color: var(--semantic-color-text-primary);
-}
-.voiceExpandedCenter {
-	flex: 1;
-	min-block-size: 0;
-	display: flex;
-	flex-direction: column;
-	align-items: center;
-	justify-content: center;
-	gap: 1.25rem;
-	padding: 1rem 1.5rem;
-	text-align: center;
-}
-.voiceOrbWrap {
-	position: relative;
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	inline-size: 10.5rem;
-	block-size: 10.5rem;
-}
-.voiceOrbAura {
-	position: absolute;
-	inset: 0;
-	border-radius: 999px;
-	border: 2px solid var(--semantic-color-border-secondary);
-	background: var(--semantic-color-background-surface);
-	opacity: 0.55;
-	transition: transform 110ms ease-out, border-color 180ms ease, opacity 180ms ease;
-}
-.voiceOrbWrap[data-phase="listening"] .voiceOrbAura { border-color: var(--semantic-color-border-information); opacity: 0.85; }
-.voiceOrbWrap[data-phase="listening"][data-level="1"] .voiceOrbAura { transform: scale(1.06); }
-.voiceOrbWrap[data-phase="listening"][data-level="2"] .voiceOrbAura { transform: scale(1.13); }
-.voiceOrbWrap[data-phase="listening"][data-level="3"] .voiceOrbAura { transform: scale(1.2); }
-.voiceOrbWrap[data-phase="speaking"] .voiceOrbAura {
-	border-color: var(--semantic-color-border-primary);
-	animation: callPulse 1.4s ease-in-out infinite;
-}
-.voiceOrbWrap[data-phase="thinking"] .voiceOrbAura {
-	border-color: var(--semantic-color-border-secondary);
-	animation: callBreathe 2s ease-in-out infinite;
-}
-@keyframes callPulse {
-	0%, 100% { transform: scale(1); opacity: 0.55; }
-	50% { transform: scale(1.12); opacity: 0.9; }
-}
-@keyframes callBreathe {
-	0%, 100% { transform: scale(0.98); opacity: 0.45; }
-	50% { transform: scale(1.05); opacity: 0.75; }
-}
-.voiceExpandedCaption {
-	margin: 0;
-	max-inline-size: 20rem;
-	min-block-size: 2.75rem;
-	color: var(--semantic-color-text-primary);
-	font: var(--semantic-typography-ui-secondary);
-	line-height: 1.45;
-}
-.voiceExpandedThumbDock {
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	gap: 1.5rem;
-	padding: 0.875rem 1.25rem calc(1.25rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
-	flex-shrink: 0;
-}
-.voiceThumbBtn,
-.voiceThumbBtnActive,
-.voiceThumbEndBtn {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	inline-size: 3rem;
-	block-size: 3rem;
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-	border-radius: 999px;
-	background: var(--semantic-color-background-surface);
-	color: var(--semantic-color-text-primary);
-	cursor: pointer;
-}
-.voiceThumbBtnActive {
-	border-color: var(--semantic-color-border-primary);
-	background: var(--semantic-color-background-fill-ghost-neutral-active);
-}
-.voiceThumbEndBtn {
-	border-color: transparent;
-	background: var(--semantic-color-background-fill-primary-negative);
-	color: var(--semantic-color-text-on-primary-fill);
-}
-.voiceHeroBtn,
-.voiceHeroBtnListening,
-.voiceHeroBtnInterrupt {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	inline-size: 4.25rem;
-	block-size: 4.25rem;
-	border: none;
-	border-radius: 999px;
-	background: var(--semantic-color-background-fill-primary);
-	color: var(--semantic-color-text-on-primary-fill);
-	cursor: pointer;
-}
-.voiceHeroBtn:disabled { opacity: 0.45; cursor: not-allowed; }
-.voiceHeroBtnListening {
-	background: var(--semantic-color-background-fill-primary-information);
-	color: var(--semantic-color-text-on-primary-fill);
-}
-.voiceHeroBtnInterrupt {
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-primary);
-	background: var(--semantic-color-background-fill-ghost-neutral-active);
-	color: var(--semantic-color-text-primary);
+	gap: 0.875rem;
+	max-inline-size: 28rem;
 }
 
 /* Voice Picker Carousel Modal (Screen 1) */
@@ -1252,76 +1070,7 @@
 }
 .voicePickerFoot { display: flex; flex-direction: column; }
 
-/* Post-call Summary Card (Screen 4) & Transcript Side Panel (Screen 5) */
-.voiceSummaryWrap {
-	flex-shrink: 0;
-	display: flex;
-	flex-direction: column;
-	gap: 0.375rem;
-	padding: 0 0.75rem calc(0.625rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
-}
-.voiceSummaryDivider {
-	text-align: center;
-	font: var(--semantic-typography-ui-tertiary);
-	color: var(--semantic-color-text-secondary);
-}
-.voiceSummaryCard {
-	padding: 0.625rem 0.75rem;
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-	border-radius: var(--semantic-dimension-radius-medium);
-	background: var(--semantic-color-background-surface);
-	display: flex;
-	flex-direction: column;
-	gap: 0.375rem;
-}
-.voiceSummaryTop { display: flex; align-items: center; gap: 0.625rem; }
-.voiceSummaryIcon {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	inline-size: 2rem;
-	block-size: 2rem;
-	border-radius: var(--semantic-dimension-radius-small);
-	background: var(--semantic-color-background-canvas);
-	color: var(--semantic-color-icon-secondary);
-	flex-shrink: 0;
-}
-.voiceSummaryMeta { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; }
-.voiceSummaryTitle { font: var(--semantic-typography-ui-secondary); color: var(--semantic-color-text-primary); }
-.voiceSummarySub { font: var(--semantic-typography-ui-tertiary); color: var(--semantic-color-text-secondary); }
-.voiceSummarySnippet { font: var(--semantic-typography-ui-tertiary); color: var(--semantic-color-text-secondary); }
-
-.transcriptBody {
-	flex: 1;
-	min-block-size: 0;
-	overflow-y: auto;
-	padding: 0.75rem 1rem calc(1.25rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
-	display: flex;
-	flex-direction: column;
-	gap: 0.75rem;
-}
-.transcriptMetaRow { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
-.transcriptList { display: flex; flex-direction: column; gap: 0.75rem; }
-.transcriptRowUser { display: flex; flex-direction: column; align-items: flex-end; gap: 0.1875rem; }
-.transcriptRowBot { display: flex; flex-direction: column; align-items: flex-start; gap: 0.1875rem; }
-.transcriptBubbleUser {
-	max-inline-size: 88%;
-	padding: 0.5rem 0.75rem;
-	border-radius: var(--semantic-dimension-radius-medium);
-	background: var(--semantic-color-background-fill-ghost-neutral-active);
-	color: var(--semantic-color-text-primary);
-	font: var(--semantic-typography-ui-secondary);
-	line-height: 1.4;
-}
-.transcriptBubbleBot {
-	max-inline-size: 96%;
-	color: var(--semantic-color-text-primary);
-	font: var(--semantic-typography-ui-secondary);
-	line-height: 1.45;
-}
-.transcriptTime { font: var(--semantic-typography-ui-tertiary); color: var(--semantic-color-text-secondary); }
-
-/* Voice Settings tab rows (Screen 2) */
+/* Voice Settings tab rows */
 .voiceSettingRow {
 	display: flex;
 	align-items: center;
@@ -1335,25 +1084,16 @@
 .voiceSettingInfo { min-inline-size: 0; display: flex; flex-direction: column; gap: 0.125rem; }
 .volumeSlider { inline-size: 100%; accent-color: var(--semantic-color-background-fill-primary-information); }
 
-.voiceLangRow,
-.voiceToggles { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.voiceLangRow { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 
-/* Auto-collapse voice dock body when soft keyboard opens on phone so composer stays unobstructed */
-@media (pointer: coarse) and (not (any-pointer: fine)) {
-	.sessionFrameWrap:has([data-composer][data-keyboard-up] [data-composer-field]:focus-within) .voiceDockBody {
-		display: none;
-	}
-}
 @media (prefers-reduced-motion: reduce) {
-	.voiceDock[data-phase="speaking"] .voiceDockGlow,
-	.eqBars[data-active="1"] i,
-	.voiceOrbWrap[data-phase="speaking"] .voiceOrbAura,
-	.voiceOrbWrap[data-phase="thinking"] .voiceOrbAura,
+	.composerVoiceOrb,
+	.composerVoiceOrb[data-phase],
 	.voiceOrbHalo,
 	.voiceOrb[data-previewing="1"] .voiceOrbHalo,
 	.voiceOrbLobeA,
 	.voiceOrbLobeB,
-	.voiceOrbDots { animation: none; }
+	.voiceOrbDots { animation: none; transition: none; }
 }
 @media (hover: none), (pointer: coarse) {
 	.rowMenuBtn { opacity: 1; pointer-events: auto; }
@@ -1361,15 +1101,9 @@
 @media (pointer: coarse) {
 	.iconBtn,
 	.iconBtnActive,
-	.voiceCtrlBtn,
-	.voiceCtrlBtnMuted,
 	.voicePickerArrow,
 	.rowMenuBtn,
 	.rowMenuBtnVisible { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
-	.voiceEndPill,
-	.voiceActionPill,
-	.voiceActionPillListening,
-	.voiceActionPillInterrupt { min-block-size: 2.75rem; }
 	.pickerChip,
 	.pickerChipActive { min-block-size: 2.25rem; padding: 0.375rem 0.75rem; }
 	.select,

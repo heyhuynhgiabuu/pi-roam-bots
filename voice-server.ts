@@ -506,7 +506,16 @@ export function serveVoiceRoutes(self: FacetSelf): void {
 
 		const langParam = request.query.get("lang")?.trim().toLowerCase();
 		const language = langParam === "en" || langParam === "vi" ? langParam : undefined;
+		const isPartial = request.query.get("partial") === "1";
 
+		// Reserve slot 2 exclusively for final transcriptions so rolling partials never 429 a final turn.
+		if (isPartial && inFlightStt > 0) {
+			return {
+				kind: "json",
+				headers: { "Cache-Control": "no-store" },
+				value: { text: "", skipped: true },
+			};
+		}
 		if (inFlightStt >= MAX_CONCURRENT_STT) {
 			return { kind: "error", status: 429, message: "STT queue busy" };
 		}
@@ -518,27 +527,28 @@ export function serveVoiceRoutes(self: FacetSelf): void {
 			form.append("vad_filter", "true");
 			form.append("temperature", "0");
 			if (language !== undefined) form.append("language", language);
+			if (isPartial) form.append("partial", "1");
 
 			const upstream = await fetch(`${cfg.url}/v1/audio/transcriptions`, {
 				method: "POST",
 				body: form,
 				redirect: "error",
-				signal: combinedSignal(ctx, 45_000),
+				signal: combinedSignal(ctx, isPartial ? 10_000 : 45_000),
 			});
 			if (!upstream.ok) {
 				return { kind: "error", status: 502, message: `Upstream STT failed (${upstream.status})` };
 			}
-			const parsed = (await upstream.json()) as { readonly text?: unknown };
+			const parsed = (await upstream.json()) as { readonly text?: unknown; readonly skipped?: unknown };
 			const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
 			return {
 				kind: "json",
 				headers: { "Cache-Control": "no-store" },
-				value: { text },
+				value: parsed.skipped === true ? { text: "", skipped: true } : { text },
 			};
 		} catch {
 			return { kind: "error", status: 502, message: "Local STT unreachable" };
 		} finally {
-			inFlightStt -= 1;
+			inFlightStt = Math.max(0, inFlightStt - 1);
 		}
 	};
 

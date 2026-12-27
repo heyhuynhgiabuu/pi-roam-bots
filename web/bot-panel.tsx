@@ -442,25 +442,6 @@ export function BotPanel({
 						))}
 					</div>
 
-					<div className={styles.voiceToggles}>
-						<label className={styles.checkboxRow}>
-							<input
-								checked={voicePrefs.handsFree}
-								onChange={(e) => onUpdateVoicePrefs({ handsFree: e.target.checked })}
-								type="checkbox"
-							/>
-							<span>{t("handsFree")}</span>
-						</label>
-						<label className={styles.checkboxRow}>
-							<input
-								checked={voicePrefs.autoRead}
-								onChange={(e) => onUpdateVoicePrefs({ autoRead: e.target.checked })}
-								type="checkbox"
-							/>
-							<span>{t("autoRead")}</span>
-						</label>
-					</div>
-
 					<Text className={styles.panelHint}>
 						{voiceStatus === undefined
 							? t("voicePrivacyNote")

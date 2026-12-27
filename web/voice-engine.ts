@@ -1,60 +1,81 @@
-import { idOf, type SessionId, uuidv7 } from "@earendil-works/pi-roam/v1";
-import { AgentConversation, AgentKind } from "@earendil-works/pi-roam/v1/sessions";
-import { useAction, useHeld, useMessages, useThing, useThings } from "@earendil-works/pi-roam/v1/web";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type Context, uuidv7, type Watchable, withAbortSignal } from "@earendil-works/pi-roam/v1";
+import type { Action } from "@earendil-works/pi-roam/v1/web";
 import { VOICE_STT_PATH, VOICE_TTS_PATH } from "../contract.ts";
-import { messages } from "../messages.ts";
 import {
+	AdaptiveVad,
+	type AudioDeviceLike,
+	BARGE_IN_DUCK_CONFIRM_TIMEOUT_MS,
+	BARGE_IN_DUCK_FACTOR,
+	BARGE_IN_DUCK_PARTIAL_MS,
+	BARGE_IN_ECHO_CORR_THRESHOLD,
+	BARGE_IN_ONSET_MS_HEADSET,
+	BARGE_IN_ONSET_MS_SPEAKER,
+	BARGE_IN_PRE_ROLL_MS_HEADSET,
+	BARGE_IN_PRE_ROLL_MS_SPEAKER,
+	bargeInRmsThreshold,
 	chunkSpeechText,
+	ECHO_GUARD_MS,
+	ECHO_TAIL_MS,
+	echoCancellationFor,
 	encodeWav16kMono,
 	extractLiveAssistantSnapshot,
 	extractReadySentences,
+	isConfirmedBargeInTranscript,
+	isEcho,
+	isStopVoiceCommand,
 	isWhisperHallucination,
+	isWornHeadsetDevice,
+	meaningfulTranscript,
+	MicEnvelopeAccumulator,
+	microphoneErrorMessage,
+	PlaybackEnvelopeRef,
 	pcm16ToFloat32,
 	splitEvenPcmBytes,
+	tailChunks,
+	VAD_DICTATE_SILENCE_MS,
+	VAD_MIN_VOICED_MS,
+	VAD_SILENCE_MS,
 	type VoiceLang,
-	type VoicePhase,
 } from "../voice-helpers.ts";
 import { clampVolume, signedInHeaders, type VoicePreferences, type VoiceStatus } from "./voice-prefs.ts";
 
-const AGENT_READ = ["main"] as const;
-const MAX_RECORD_SECONDS = 60;
-const CAPTURE_BUFFER_SIZE = 2048;
+export type ComposerVoiceMode = "off" | "dictate" | "realtime";
 
-// Adaptive jitter-buffer & sentence coalescing tuning for smooth streaming PCM playback.
-const INITIAL_PREBUFFER_SEC = 0.25;
-const REBUFFER_ON_UNDERRUN_SEC = 0.30;
-const MIN_SCHEDULE_CHUNK_SEC = 0.08;
-const MAX_COALESCED_TTS_CHARS = 140;
-const LIVE_UI_THROTTLE_MS = 120;
+export type ComposerVoicePhase =
+	| "off"
+	| "listening"
+	| "hearing"
+	| "transcribing"
+	| "thinking"
+	| "working"
+	| "speaking"
+	| "error";
 
-// Client-side adaptive noise-floor VAD tuning for hands-free live voice calls.
-const VAD_MARGIN = 3.5;
-const VAD_MIN_LEVEL = 0.005;
-const VAD_MAX_LEVEL = 0.12;
-const VAD_ONSET_MS = 140;
-const VAD_SILENCE_MS = 850;
-const VAD_MIN_VOICED_MS = 350;
-const VAD_PREROLL_MS = 500;
-const HANDS_FREE_REARM_MS = 280;
-
-type ViewWatchHandle = {
-	readonly value: unknown;
-	start(fn: (call: { readonly kind: string; readonly value?: unknown }) => Promise<void> | void): void;
-	stop(): Promise<void> | void;
+export type VoiceChatTarget = {
+	readonly view: Watchable<unknown>;
+	readonly run: Action["overlap"];
+	readonly send: (text: string, requestId: string) => Promise<unknown>;
+	readonly stop: () => Promise<void>;
 };
 
-export type TranscriptEntry = {
-	readonly id: string;
-	readonly role: "user" | "assistant";
-	readonly text: string;
-	readonly at: number;
+export type DictateSink = {
+	readonly insert: (text: string) => void;
+	readonly focus: () => void;
 };
 
-export type CallSummary = {
-	readonly startedAt: number;
-	readonly durationSec: number;
-	readonly entries: readonly TranscriptEntry[];
+export type ComposerVoiceEngineDeps = {
+	readonly fetchFn?: typeof fetch;
+	readonly now?: () => number;
+	readonly isCoarsePointer?: () => boolean;
+	readonly headersFn?: () => Record<string, string>;
+	/** Optional capture hook for deterministic tests without browser MediaDevices. */
+	readonly openCapture?: () => void;
+	/** Optional override for final STT timeout (defaults to 45s). */
+	readonly finalTimeoutMs?: number;
+	/** Optional override for worn-headset detection in deterministic tests. */
+	readonly isWornHeadset?: () => boolean;
+	/** Optional override for duck-confirm timeout (defaults to 2.5s). */
+	readonly duckConfirmTimeoutMs?: number;
 };
 
 type SpeechRecognitionResultLike = {
@@ -83,14 +104,21 @@ type SpeechRecognitionLike = {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
-type ActiveRecorder = {
-	readonly stream: MediaStream;
-	readonly source: MediaStreamAudioSourceNode;
-	readonly processor: ScriptProcessorNode;
-	readonly chunks: Float32Array[];
-	readonly sampleRate: number;
-	readonly timer: ReturnType<typeof setTimeout>;
-};
+const CAPTURE_BUFFER_SIZE = 1024;
+const MAX_RECORD_SECONDS = 60;
+const PARTIAL_INTERVAL_MS = 650;
+const PARTIAL_MIN_AUDIO_SEC = 0.4;
+const PARTIAL_WINDOW_SEC = 10;
+const PARTIAL_TIMEOUT_MS = 8_000;
+const FINAL_TIMEOUT_MS = 45_000;
+const INITIAL_PREBUFFER_SEC = 0.25;
+const REBUFFER_ON_UNDERRUN_SEC = 0.3;
+const MIN_SCHEDULE_CHUNK_SEC = 0.08;
+const MAX_COALESCED_TTS_CHARS = 140;
+const WATCHDOG_SLACK_MS = 2_000;
+const SPOKEN_HISTORY_LIMIT = 30;
+const RESUME_WAIT_MS = 1_500;
+const ERROR_DISPLAY_MS = 8_000;
 
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | undefined {
 	if (typeof window === "undefined") return undefined;
@@ -99,6 +127,11 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | undefined {
 		webkitSpeechRecognition?: SpeechRecognitionCtor;
 	};
 	return win.SpeechRecognition ?? win.webkitSpeechRecognition;
+}
+
+export function isCoarsePointerDevice(): boolean {
+	if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+	return window.matchMedia("(pointer: coarse)").matches;
 }
 
 export function pickBrowserVoice(lang: VoiceLang): SpeechSynthesisVoice | undefined {
@@ -157,394 +190,1940 @@ async function resampleChunksTo16kWav(
 	}
 }
 
-export function useVoiceCallEngine({
-	session,
-	botWorking,
-	prefs,
-	status,
-	onAudioPermissionGranted,
-	onLiveSummaryChange,
-}: {
-	readonly session: SessionId;
-	readonly botWorking: boolean;
-	readonly prefs: VoicePreferences;
-	readonly status: VoiceStatus | undefined;
-	readonly onAudioPermissionGranted?: () => void;
-	readonly onLiveSummaryChange?: (summary: CallSummary) => void;
-}) {
-	const { t } = useMessages(messages);
-	const SpeechCtor = getSpeechRecognitionCtor();
+function isAudioContextRunning(ctx: AudioContext): boolean {
+	return ctx.state === "running";
+}
 
-	const [phase, setPhase] = useState<VoicePhase>("idle");
-	const [caption, setCaption] = useState("");
-	const [notice, setNotice] = useState<string | undefined>(undefined);
-	const [transcribing, setTranscribing] = useState(false);
-	const [micMuted, setMicMuted] = useState(false);
-	const [speakerMuted, setSpeakerMuted] = useState(false);
-	const [transcript, setTranscript] = useState<readonly TranscriptEntry[]>([]);
+/**
+ * Single shared playback AudioContext + voice DSP chain across the page.
+ * Keeps Safari well below its 4-6 active AudioContext limit and isolates TTS playback
+ * from microphone reopen / Bluetooth HFP sample-rate changes.
+ */
+class SharedVoicePlayback {
+	#ctx: AudioContext | undefined;
+	#inputNode: AudioNode | undefined;
+	#gainNode: GainNode | undefined;
+	#analyser: AnalyserNode | undefined;
+	#volume = 1;
+	#duckFactor = 1;
+	readonly #envelope = new PlaybackEnvelopeRef();
+	#owner: symbol | undefined;
+	#activeSources = new Set<AudioBufferSourceNode>();
+	#nextPlayTime = 0;
+	#watchdog: ReturnType<typeof setTimeout> | undefined;
+	#ampFrame = 0;
+	#onLevel: ((level: number) => void) | undefined;
+	#onStalled: (() => void) | undefined;
+	#onDrained: (() => void) | undefined;
+	#onStateRunning: (() => void) | undefined;
 
-	const startedAtRef = useRef(Date.now());
-	const transcriptRef = useRef<readonly TranscriptEntry[]>([]);
-	const captionRef = useRef("");
-	const liveUiFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	const seqRef = useRef(0);
+	get context(): AudioContext | undefined {
+		return this.#ctx;
+	}
 
-	// Direct DOM-ref level updates (0 React re-renders during mic capture)
-	const levelTargetsRef = useRef<Set<HTMLElement>>(new Set());
-	const lastLevelRef = useRef<"0" | "1" | "2" | "3">("0");
-	const lastLevelUpdateRef = useRef(0);
+	get activeSourceCount(): number {
+		return this.#activeSources.size;
+	}
 
-	// Media & streaming refs
-	const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-	const recorderRef = useRef<ActiveRecorder | null>(null);
-	const recordRunRef = useRef(0);
-	const sttAbortRef = useRef<AbortController | null>(null);
-	const audioCtxRef = useRef<AudioContext | null>(null);
-	const gainNodeRef = useRef<GainNode | null>(null);
-	const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
-	const nextPlayTimeRef = useRef(0);
-	const ttsAbortRef = useRef<AbortController | null>(null);
-	const speakRunRef = useRef(0);
-	const ttsQueueRef = useRef<string[]>([]);
-	const ttsDrainingRef = useRef(false);
-	const rearmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	get nextPlayTime(): number {
+		return this.#nextPlayTime;
+	}
 
-	// Live view streaming & transcript sync state
-	const initializedBaselineRef = useRef(false);
-	const baselineEntryIdRef = useRef(-1);
-	const liveTurnSeqRef = useRef(0);
-	const activeAttemptRef = useRef<number | null>(null);
-	const spokenOffsetRef = useRef(0);
-	const ignoreLiveUntilNewTurnRef = useRef(false);
-	const pendingVoiceUsersRef = useRef<{ readonly id: string; readonly text: string }[]>([]);
+	get playbackTime(): number {
+		return this.#ctx?.currentTime ?? 0;
+	}
 
-	// Mirror mutable flags in refs for async callbacks
-	const statusRef = useRef(status);
-	statusRef.current = status;
-	const prefsRef = useRef(prefs);
-	prefsRef.current = prefs;
-	const micMutedRef = useRef(micMuted);
-	micMutedRef.current = micMuted;
-	const speakerMutedRef = useRef(speakerMuted);
-	speakerMutedRef.current = speakerMuted;
-	const phaseRef = useRef(phase);
-	phaseRef.current = phase;
-	const startListeningRef = useRef<() => void>(() => {});
-	const onPermRef = useRef(onAudioPermissionGranted);
-	onPermRef.current = onAudioPermissionGranted;
-	const onLiveSummaryRef = useRef(onLiveSummaryChange);
-	onLiveSummaryRef.current = onLiveSummaryChange;
+	get effectiveVolume(): number {
+		return this.#volume * this.#duckFactor;
+	}
 
-	const currentDurationSec = () => Math.max(0, Math.floor((Date.now() - startedAtRef.current) / 1000));
+	get duckFactor(): number {
+		return this.#duckFactor;
+	}
 
-	const pushMicLevelDom = useCallback((lvl: "0" | "1" | "2" | "3") => {
-		if (lastLevelRef.current === lvl) return;
-		lastLevelRef.current = lvl;
-		for (const el of levelTargetsRef.current) {
-			el.dataset.level = lvl;
+	get envelope(): PlaybackEnvelopeRef {
+		return this.#envelope;
+	}
+
+	#applyGain(rampMs = 0): void {
+		const target = this.#volume * this.#duckFactor;
+		if (this.#gainNode === undefined || this.#ctx === undefined) return;
+		const now = this.#ctx.currentTime;
+		const param = this.#gainNode.gain;
+		const current = param.value;
+		if (typeof param.cancelScheduledValues === "function") {
+			param.cancelScheduledValues(now);
 		}
-	}, []);
-
-	const registerLevelTarget = useCallback((el: HTMLElement | null) => {
-		if (el !== null) {
-			el.dataset.level = lastLevelRef.current;
-			levelTargetsRef.current.add(el);
-			return;
+		if (rampMs > 0 && typeof param.linearRampToValueAtTime === "function") {
+			param.setValueAtTime(current, now);
+			param.linearRampToValueAtTime(target, now + rampMs / 1000);
+		} else {
+			param.setValueAtTime(target, now);
 		}
-		for (const node of levelTargetsRef.current) {
-			if (!node.isConnected) levelTargetsRef.current.delete(node);
-		}
-	}, []);
+	}
 
-	// Sync GainNode volume live when user adjusts Volume slider
-	useEffect(() => {
-		if (gainNodeRef.current !== null) {
-			gainNodeRef.current.gain.value = clampVolume(prefs.volume);
-		}
-	}, [prefs.volume]);
+	setVolume(volume: number): void {
+		this.#volume = clampVolume(volume);
+		this.#applyGain(0);
+	}
 
-	const agents = useThings(session, { kind: AgentKind });
-	const agentRow = agents.kind === "ready" ? agents.rows[0] : undefined;
-	const agentId = agentRow === undefined ? undefined : idOf(AgentKind, agentRow);
-	const agentHold = useThing(AgentKind, session, agentId, AGENT_READ);
-	const mainKey = agentHold.kind === "ready" ? agentHold.held.data.main : null;
-	const botWorkingRef = useRef(botWorking);
-	botWorkingRef.current = botWorking;
+	setDuck(owner: symbol, factor: number, rampMs: number): void {
+		if (this.#owner !== owner) return;
+		this.#duckFactor = Math.max(0, Math.min(1, factor));
+		this.#applyGain(rampMs);
+	}
 
-	const convHold = useHeld(AgentConversation, mainKey === null ? undefined : { session, conversation: mainKey }, []);
-	const send = convHold.kind === "ready" ? convHold.held.can.send : undefined;
-	const stopAgent = convHold.kind === "ready" ? convHold.held.can.stop : undefined;
-	const read = convHold.kind === "ready" ? convHold.held.can.read : undefined;
-	const sendAction = useAction();
-	const watchAction = useAction();
-
-	const hasLocalStt =
-		status?.stt.available === true &&
-		typeof navigator !== "undefined" &&
-		typeof navigator.mediaDevices?.getUserMedia === "function";
-	const canDictate = hasLocalStt || SpeechCtor !== undefined;
-
-	const clearRearmTimer = useCallback(() => {
-		if (rearmTimerRef.current !== null) {
-			clearTimeout(rearmTimerRef.current);
-			rearmTimerRef.current = null;
-		}
-	}, []);
-
-	const flushLiveUi = useCallback(() => {
-		if (liveUiFlushTimerRef.current !== null) {
-			clearTimeout(liveUiFlushTimerRef.current);
-			liveUiFlushTimerRef.current = null;
-		}
-		const nextEntries = transcriptRef.current;
-		setTranscript(nextEntries);
-		setCaption(captionRef.current);
-		onLiveSummaryRef.current?.({
-			startedAt: startedAtRef.current,
-			durationSec: currentDurationSec(),
-			entries: nextEntries,
-		});
-	}, []);
-
-	const scheduleLiveUiFlush = useCallback(() => {
-		if (liveUiFlushTimerRef.current !== null) return;
-		liveUiFlushTimerRef.current = setTimeout(() => {
-			liveUiFlushTimerRef.current = null;
-			flushLiveUi();
-		}, LIVE_UI_THROTTLE_MS);
-	}, [flushLiveUi]);
-
-	const setCaptionImmediate = useCallback((next: string) => {
-		captionRef.current = next;
-		setCaption(next);
-	}, []);
-
-	const upsertTranscriptRef = useCallback(
-		(entry: TranscriptEntry, replaceId?: string, immediate = true) => {
-			const prev = transcriptRef.current;
-			const targetIdx =
-				replaceId !== undefined
-					? prev.findIndex((e) => e.id === replaceId || e.id === entry.id)
-					: prev.findIndex((e) => e.id === entry.id);
-			let next: TranscriptEntry[];
-			if (targetIdx >= 0) {
-				next = [...prev];
-				next[targetIdx] = entry;
-			} else {
-				next = [...prev, entry];
-			}
-			transcriptRef.current = next;
-			if (immediate) {
-				flushLiveUi();
-			} else {
-				scheduleLiveUiFlush();
-			}
-		},
-		[flushLiveUi, scheduleLiveUiFlush],
-	);
-
-	const ensureAudioContext = useCallback((): AudioContext | undefined => {
+	/**
+	 * Must be called synchronously inside a user tap BEFORE awaiting getUserMedia,
+	 * otherwise iOS Safari loses transient user activation and suspends playback.
+	 */
+	unlockSync(volume: number): AudioContext | undefined {
+		this.#volume = clampVolume(volume);
 		if (typeof window === "undefined") return undefined;
-		const AudioCtxCtor =
-			window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-		if (AudioCtxCtor === undefined) return undefined;
-		let ctx = audioCtxRef.current;
-		if (ctx === null || ctx.state === "closed") {
-			ctx = new AudioCtxCtor();
-			audioCtxRef.current = ctx;
+		const Ctor =
+			window.AudioContext ??
+			(window as unknown as { readonly webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+		if (Ctor === undefined) return undefined;
+
+		if (this.#ctx === undefined || this.#ctx.state === "closed") {
+			const ctx = new Ctor();
+			const highpass = ctx.createBiquadFilter();
+			highpass.type = "highpass";
+			highpass.frequency.value = 150;
+
+			const lowpass = ctx.createBiquadFilter();
+			lowpass.type = "lowpass";
+			lowpass.frequency.value = 7200;
+
+			const presence = ctx.createBiquadFilter();
+			presence.type = "peaking";
+			presence.frequency.value = 2600;
+			presence.Q.value = 0.9;
+			presence.gain.value = 3.5;
+
+			const compressor = ctx.createDynamicsCompressor();
+			compressor.threshold.value = -24;
+			compressor.knee.value = 18;
+			compressor.ratio.value = 3;
+			compressor.attack.value = 0.006;
+			compressor.release.value = 0.12;
+
 			const gain = ctx.createGain();
-			gain.gain.value = clampVolume(prefsRef.current.volume);
+			gain.gain.value = this.#volume * this.#duckFactor;
+
+			const analyser = ctx.createAnalyser();
+			analyser.fftSize = 512;
+			analyser.smoothingTimeConstant = 0.55;
+
+			highpass.connect(lowpass);
+			lowpass.connect(presence);
+			presence.connect(compressor);
+			compressor.connect(gain);
 			gain.connect(ctx.destination);
-			gainNodeRef.current = gain;
-		} else if (gainNodeRef.current === null) {
-			const gain = ctx.createGain();
-			gain.gain.value = clampVolume(prefsRef.current.volume);
-			gain.connect(ctx.destination);
-			gainNodeRef.current = gain;
+			gain.connect(analyser);
+
+			ctx.onstatechange = () => {
+				if (isAudioContextRunning(ctx)) {
+					this.#onStateRunning?.();
+				}
+			};
+
+			this.#ctx = ctx;
+			this.#inputNode = highpass;
+			this.#gainNode = gain;
+			this.#analyser = analyser;
 		}
-		if (ctx.state === "suspended") {
+
+		const ctx = this.#ctx;
+		this.#applyGain(0);
+		if (!isAudioContextRunning(ctx)) {
 			void ctx.resume().catch(() => {});
 		}
-		return ctx;
-	}, []);
-
-	const stopSpeaking = useCallback(() => {
-		speakRunRef.current += 1;
-		ttsQueueRef.current = [];
-		ttsDrainingRef.current = false;
-		if (ttsAbortRef.current !== null) {
-			ttsAbortRef.current.abort();
-			ttsAbortRef.current = null;
-		}
-		for (const src of activeSourcesRef.current) {
-			try {
-				src.onended = null;
-				src.stop();
-			} catch {
-				// Already stopped.
-			}
-		}
-		activeSourcesRef.current.clear();
-		nextPlayTimeRef.current = 0;
-		if (typeof window !== "undefined" && "speechSynthesis" in window) {
-			window.speechSynthesis.cancel();
-		}
-		setPhase((curr) => (curr === "speaking" ? "idle" : curr));
-	}, []);
-
-	const releaseRecorder = useCallback((): ActiveRecorder | null => {
-		const rec = recorderRef.current;
-		recorderRef.current = null;
-		pushMicLevelDom("0");
-		if (rec === null) return null;
-		clearTimeout(rec.timer);
+		// One silent sample inside the gesture unlocks iOS Safari media output reliably.
 		try {
-			rec.processor.onaudioprocess = null;
-			rec.source.disconnect();
-			rec.processor.disconnect();
+			const silence = ctx.createBuffer(1, 1, ctx.sampleRate);
+			const src = ctx.createBufferSource();
+			src.buffer = silence;
+			src.connect(ctx.destination);
+			src.start(0);
 		} catch {
-			// Ignore disconnect races.
+			// Ignore unlock probe failure on restricted runtimes.
 		}
-		for (const track of rec.stream.getTracks()) {
+		return ctx;
+	}
+
+	async ensureRunning(): Promise<boolean> {
+		const ctx = this.#ctx;
+		if (ctx === undefined) return false;
+		if (isAudioContextRunning(ctx)) return true;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([
+			ctx.resume().catch(() => {}),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, RESUME_WAIT_MS);
+			}),
+		]);
+		if (timer !== undefined) clearTimeout(timer);
+		return isAudioContextRunning(ctx);
+	}
+
+	claim(
+		owner: symbol,
+		callbacks: {
+			readonly onLevel: (level: number) => void;
+			readonly onStalled: () => void;
+			readonly onDrained: () => void;
+			readonly onStateRunning: () => void;
+		},
+	): void {
+		if (this.#owner !== undefined && this.#owner !== owner) {
+			this.stopSources(this.#owner);
+		}
+		this.#owner = owner;
+		this.#onLevel = callbacks.onLevel;
+		this.#onStalled = callbacks.onStalled;
+		this.#onDrained = callbacks.onDrained;
+		this.#onStateRunning = callbacks.onStateRunning;
+	}
+
+	startLevelLoop(owner: symbol): void {
+		if (this.#owner !== owner || this.#analyser === undefined || typeof requestAnimationFrame !== "function") {
+			return;
+		}
+		if (this.#ampFrame !== 0) return;
+		const analyser = this.#analyser;
+		const data = new Uint8Array(analyser.fftSize);
+		let smoothed = 0;
+		const tick = () => {
+			if (this.#owner !== owner || this.#activeSources.size === 0) {
+				this.#ampFrame = 0;
+				this.#onLevel?.(0);
+				return;
+			}
+			analyser.getByteTimeDomainData(data);
+			let sum = 0;
+			for (let i = 0; i < data.length; i++) {
+				const centered = (data[i]! - 128) / 128;
+				sum += centered * centered;
+			}
+			const rms = Math.sqrt(sum / data.length);
+			const amp = Math.min(1, rms * 3.4);
+			smoothed = smoothed * 0.55 + amp * 0.45;
+			this.#onLevel?.(smoothed);
+			this.#ampFrame = requestAnimationFrame(tick);
+		};
+		this.#ampFrame = requestAnimationFrame(tick);
+	}
+
+	scheduleBuffer(
+		owner: symbol,
+		audioBuffer: AudioBuffer,
+		onEnded: () => void,
+	): boolean {
+		const ctx = this.#ctx;
+		const input = this.#inputNode;
+		if (this.#owner !== owner || ctx === undefined || input === undefined) return false;
+		const source = ctx.createBufferSource();
+		source.buffer = audioBuffer;
+		source.connect(input);
+		const startAt = Math.max(ctx.currentTime + 0.02, this.#nextPlayTime);
+		this.#nextPlayTime = startAt + audioBuffer.duration;
+		this.#envelope.prune(ctx.currentTime);
+		this.#envelope.pushPcm(audioBuffer.getChannelData(0), audioBuffer.sampleRate, startAt, 1);
+		this.#activeSources.add(source);
+		source.onended = () => {
+			source.disconnect();
+			this.#activeSources.delete(source);
+			if (this.#activeSources.size === 0) {
+				this.#clearWatchdog();
+			}
+			onEnded();
+		};
+		source.start(startAt);
+		this.startLevelLoop(owner);
+		this.#armWatchdog(owner, ctx);
+		return true;
+	}
+
+	stopSources(owner: symbol): void {
+		if (this.#owner !== owner) return;
+		this.#clearWatchdog();
+		if (this.#ampFrame !== 0 && typeof cancelAnimationFrame === "function") {
+			cancelAnimationFrame(this.#ampFrame);
+			this.#ampFrame = 0;
+		}
+		for (const source of this.#activeSources) {
+			source.onended = null;
 			try {
-				track.stop();
+				source.stop();
+				source.disconnect();
 			} catch {
-				// Ignore.
+				// Ignore already stopped buffer source.
 			}
 		}
-		return rec;
-	}, [pushMicLevelDom]);
+		this.#activeSources.clear();
+		this.#nextPlayTime = 0;
+		this.#duckFactor = 1;
+		this.#applyGain(0);
+		if (this.#ctx !== undefined) this.#envelope.truncateFrom(this.#ctx.currentTime);
+		else this.#envelope.reset();
+		this.#onLevel?.(0);
+	}
 
-	const abortListening = useCallback(() => {
-		clearRearmTimer();
-		recordRunRef.current += 1;
-		releaseRecorder();
-		if (sttAbortRef.current !== null) {
-			sttAbortRef.current.abort();
-			sttAbortRef.current = null;
-			setTranscribing(false);
+	releaseOwner(owner: symbol): void {
+		if (this.#owner !== owner) return;
+		this.stopSources(owner);
+		this.#duckFactor = 1;
+		this.#envelope.reset();
+		this.#owner = undefined;
+		this.#onLevel = undefined;
+		this.#onStalled = undefined;
+		this.#onDrained = undefined;
+		this.#onStateRunning = undefined;
+	}
+
+	#clearWatchdog(): void {
+		if (this.#watchdog !== undefined) {
+			clearTimeout(this.#watchdog);
+			this.#watchdog = undefined;
 		}
-		const rec = recognitionRef.current;
-		if (rec !== null) {
-			recognitionRef.current = null;
+	}
+
+	#armWatchdog(owner: symbol, ctx: AudioContext): void {
+		this.#clearWatchdog();
+		const remainingMs = Math.max(0, (this.#nextPlayTime - ctx.currentTime) * 1000);
+		this.#watchdog = setTimeout(() => {
+			if (this.#owner !== owner || this.#activeSources.size === 0) return;
+			this.stopSources(owner);
+			if (!isAudioContextRunning(ctx)) {
+				this.#onStalled?.();
+			} else {
+				this.#onDrained?.();
+			}
+		}, remainingMs + WATCHDOG_SLACK_MS);
+	}
+}
+
+const sharedPlayback = new SharedVoicePlayback();
+
+/**
+ * Class-based voice engine for a single composer target (`session#conversation` or draft screen).
+ * Decouples 60fps audio amplitude, warm MediaStream capture, rolling partial STT, and TTS queue
+ * from React render cycles while exposing a clean snapshot for `useSyncExternalStore`.
+ */
+export class ComposerVoiceEngine {
+	mode: ComposerVoiceMode = "off";
+	phase: ComposerVoicePhase = "off";
+	muted = false;
+	level = 0;
+	caption = "";
+	error: string | undefined = undefined;
+	audioBlocked = false;
+
+	readonly #owner = Symbol("voice-engine");
+	readonly #getChat: () => VoiceChatTarget | undefined;
+	readonly #getPrefs: () => VoicePreferences;
+	readonly #getStatus: () => VoiceStatus | undefined;
+	readonly #onChange: () => void;
+	readonly #fetchFn: typeof fetch;
+	readonly #now: () => number;
+	readonly #isCoarsePointer: () => boolean;
+	readonly #headersFn: () => Record<string, string>;
+	readonly #openCaptureOverride: (() => void) | undefined;
+	readonly #finalTimeoutMs: number;
+	readonly #isWornHeadsetOverride: (() => boolean) | undefined;
+	readonly #duckConfirmTimeoutMs: number;
+
+	#sessionGen = 0;
+	#captureGen = 0;
+	#captureKind: "none" | "local" | "webspeech" = "none";
+	#turnGen = 0;
+	#bargeIn: "none" | "ducked" | "pending" | "confirmed" = "none";
+	#overlappedSpeakerTts = false;
+	#isWornHeadset = false;
+	#headsetRefreshGen = 0;
+	#bargeInOnsetMs = 0;
+	#bargeInPreRoll: Float32Array[] = [];
+	readonly #micEnv = new MicEnvelopeAccumulator(20);
+	#duckTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
+	#partialSeq = 0;
+	#partialInFlight = false;
+	#partialTimer: ReturnType<typeof setInterval> | undefined;
+	#partialAbort: AbortController | undefined;
+	#finalAbort: AbortController | undefined;
+	#maxRecordTimer: ReturnType<typeof setTimeout> | undefined;
+	#errorTimer: ReturnType<typeof setTimeout> | undefined;
+
+	#vad = new AdaptiveVad();
+	#dictateRawChunks: Float32Array[] = [];
+	#dictateSink: DictateSink | undefined;
+	#captureSampleRate = 16_000;
+	#micStream: MediaStream | undefined;
+	#micCtx: AudioContext | undefined;
+	#micSource: MediaStreamAudioSourceNode | undefined;
+	#micProcessor: ScriptProcessorNode | undefined;
+	#micSilentGain: GainNode | undefined;
+	#echoCancellation = true;
+	#reopeningMic: Promise<void> = Promise.resolve();
+	#recognition: SpeechRecognitionLike | undefined;
+	#wakeLock: { release(): Promise<void>; readonly released?: boolean } | undefined;
+
+	#viewRef: Watchable<unknown> | undefined;
+	#unsubView: (() => void) | undefined;
+	#baselineInitialized = false;
+	#lastCommittedId = -1;
+	#baselineLiveKey: string | undefined;
+	#currentLiveKey: string | undefined;
+	#spokenLiveKey: string | undefined;
+	#spokenLiveOffset = 0;
+	#skippedLiveKeys = new Set<string>();
+	#skippedCommitKey: string | undefined;
+	#botBusy = false;
+	#botWorking = false;
+	#appliedMicDeviceId = "";
+	#lastUnblockAt = 0;
+
+	#speakGen = 0;
+	#ttsDraining = false;
+	#activeTtsBackend: "none" | "local" | "browser" = "none";
+	#ttsQueue: string[] = [];
+	#ttsAbort: AbortController | undefined;
+	#speaking = false;
+	#spokeAt = 0;
+	#recentSpoken: { readonly text: string; readonly at: number }[] = [];
+	#transcribing = false;
+	#listenersAttached = false;
+
+	readonly #onDevices = (): void => {
+		this.#followAudioOutput();
+	};
+
+	readonly #onVisibility = (): void => {
+		if (typeof document === "undefined" || document.visibilityState !== "visible") return;
+		if (this.mode !== "realtime") return;
+		void this.#acquireWakeLock();
+		void this.#checkContexts();
+	};
+
+	constructor(
+		getChat: () => VoiceChatTarget | undefined,
+		getPrefs: () => VoicePreferences,
+		getStatus: () => VoiceStatus | undefined,
+		onChange: () => void,
+		deps?: ComposerVoiceEngineDeps,
+	) {
+		this.#getChat = getChat;
+		this.#getPrefs = getPrefs;
+		this.#getStatus = getStatus;
+		this.#onChange = onChange;
+		this.#fetchFn = deps?.fetchFn ?? ((input, init) => fetch(input, init));
+		this.#now = deps?.now ?? (() => Date.now());
+		this.#isCoarsePointer = deps?.isCoarsePointer ?? isCoarsePointerDevice;
+		this.#headersFn = deps?.headersFn ?? signedInHeaders;
+		this.#openCaptureOverride = deps?.openCapture;
+		this.#finalTimeoutMs = deps?.finalTimeoutMs ?? FINAL_TIMEOUT_MS;
+		this.#isWornHeadsetOverride = deps?.isWornHeadset;
+		this.#duckConfirmTimeoutMs = deps?.duckConfirmTimeoutMs ?? BARGE_IN_DUCK_CONFIRM_TIMEOUT_MS;
+	}
+
+	get ducked(): boolean {
+		return this.#bargeIn === "ducked";
+	}
+
+	get running(): boolean {
+		return this.mode === "realtime";
+	}
+
+	get dictating(): boolean {
+		return this.mode === "dictate";
+	}
+
+	get reading(): boolean {
+		return this.mode === "realtime" && (this.#speaking || this.#ttsDraining || this.#ttsQueue.length > 0);
+	}
+
+	/** Synchronizes live volume slider updates to the shared playback chain. */
+	syncVolume(): void {
+		sharedPlayback.setVolume(this.#getPrefs().volume);
+	}
+
+	/** Reopens microphone capture if the user selects a different input device mid-call. */
+	syncMicDevice(): void {
+		if (this.mode === "off" || this.muted || this.#micStream === undefined) return;
+		const wantedMic = this.#getPrefs().micDeviceId.trim();
+		if (wantedMic === this.#appliedMicDeviceId) return;
+		void this.#openCapture(this.#sessionGen);
+	}
+
+	/** Rebinds conversation view subscription when `AgentConversation` reference refreshes. */
+	rebind(): void {
+		if (this.mode !== "realtime") return;
+		const chat = this.#getChat();
+		const nextView = chat?.view;
+		if (nextView === this.#viewRef) return;
+		this.#unsubView?.();
+		this.#unsubView = undefined;
+		this.#viewRef = nextView;
+		if (chat !== undefined && nextView !== undefined) {
+			const ended = new AbortController();
+			const gen = this.#sessionGen;
+			void chat
+				.run((ctx) => nextView.watch(withAbortSignal(ended.signal, ctx)))
+				.then((watched) => {
+					if (ended.signal.aborted || this.#sessionGen !== gen) return;
+					if (watched.kind === "failed") {
+						this.#reportError(`Conversation unavailable: ${watched.error}`);
+						return;
+					}
+					this.handleViewSnapshot(watched.value.value);
+					watched.value.start(async (call) => {
+						if (ended.signal.aborted || this.#sessionGen !== gen) return;
+						if (call.kind === "value") this.handleViewSnapshot(call.value);
+					});
+				});
+			this.#unsubView = () => ended.abort();
+		}
+		this.#recomputePhase();
+	}
+
+	/** Toggles one-shot Dictate-to-composer mode (never activates worker VOICE_PROMPT). */
+	toggleDictate(sink: DictateSink): void {
+		if (this.mode === "dictate") {
+			void this.#finishDictate(true);
+			return;
+		}
+		if (this.mode === "realtime") {
+			this.stop();
+		}
+		this.#startDictate(sink);
+	}
+
+	/** Toggles continuous Realtime Voice mode; while speaking, tap interrupts speech only. */
+	toggleRealtime(): void {
+		if (this.mode === "dictate") {
+			// Discard un-finalized dictate audio cleanly without mutating composer draft.
+			this.stop();
+		} else if (this.mode === "realtime") {
+			if (this.audioBlocked) {
+				this.unblock();
+				return;
+			}
+			// Guard against the same tap triggering unblock() via pointerdown right before click.
+			if (this.#now() - this.#lastUnblockAt < 250) {
+				return;
+			}
+			if (this.reading) {
+				this.interrupt();
+				return;
+			}
+			this.stop();
+			return;
+		}
+		this.#startRealtime();
+	}
+
+	/** Mutes or unmutes the microphone while keeping Realtime Voice mode active. */
+	setMuted(nextMuted: boolean): void {
+		if (this.mode !== "realtime" || this.muted === nextMuted) return;
+		this.muted = nextMuted;
+		if (nextMuted) {
+			this.#turnGen += 1;
+			this.#captureKind = "none";
+			this.#headsetRefreshGen += 1;
+			this.#isWornHeadset = false;
+			this.#clearDuckTimer();
+			this.#clearBargeInDetector();
+			this.#bargeIn = "none";
+			this.#overlappedSpeakerTts = false;
+			sharedPlayback.setDuck(this.#owner, 1, 0);
+			this.#abortPartialStt();
+			this.#abortFinalStt();
+			this.#releaseMicHardware();
+			this.#stopWebSpeech();
+			this.#vad.flushUtterance();
+			this.caption = "";
+			this.level = 0;
+		} else {
+			this.error = undefined;
+			void this.#openCapture(this.#sessionGen);
+		}
+		this.#recomputePhase();
+	}
+
+	/** Stops reading the current answer; Realtime Voice stays on and listens after echo guard. */
+	interrupt(): void {
+		if (this.mode !== "realtime") return;
+		this.#clearDuckTimer();
+		this.#clearBargeInDetector();
+		this.#bargeIn = "none";
+		this.#abortPartialStt();
+		if (!this.#transcribing) {
+			this.#turnGen += 1;
+			this.#overlappedSpeakerTts = false;
+			this.caption = "";
+		}
+		this.#stopSpeaking(true);
+		if (this.#currentLiveKey !== undefined) {
+			this.#skippedLiveKeys.add(this.#currentLiveKey);
+			this.#skippedCommitKey = this.#currentLiveKey;
+		}
+		this.#recomputePhase();
+		this.#maybeRestartWebSpeech();
+	}
+
+	/** Resumes blocked playback & capture AudioContexts synchronously inside a user tap. */
+	unblock(): void {
+		if (this.mode !== "realtime") return;
+		this.#lastUnblockAt = this.#now();
+		sharedPlayback.unlockSync(this.#getPrefs().volume);
+		if (this.#micCtx !== undefined && !isAudioContextRunning(this.#micCtx)) {
+			void this.#micCtx.resume().catch(() => {});
+		}
+		void this.#checkContexts();
+	}
+
+	/** Completely stops Dictate or Realtime mode and releases every hardware/network resource. */
+	stop(): void {
+		this.#sessionGen += 1;
+		this.#captureKind = "none";
+		this.#turnGen += 1;
+		this.#headsetRefreshGen += 1;
+		this.#isWornHeadset = false;
+		this.#clearDuckTimer();
+		this.#clearBargeInDetector();
+		this.#bargeIn = "none";
+		this.#overlappedSpeakerTts = false;
+		this.#abortPartialStt();
+		this.#abortFinalStt();
+		this.#stopSpeaking(false);
+		sharedPlayback.releaseOwner(this.#owner);
+		this.#releaseMicHardware();
+		this.#stopWebSpeech();
+		this.#unsubView?.();
+		this.#unsubView = undefined;
+		this.#viewRef = undefined;
+		this.#detachGlobalListeners();
+		this.#releaseWakeLock();
+		if (this.#errorTimer !== undefined) {
+			clearTimeout(this.#errorTimer);
+			this.#errorTimer = undefined;
+		}
+
+		this.#vad.resetAll();
+		this.#dictateRawChunks = [];
+		this.#dictateSink = undefined;
+		this.#baselineInitialized = false;
+		this.#baselineLiveKey = undefined;
+		this.#currentLiveKey = undefined;
+		this.#spokenLiveKey = undefined;
+		this.#spokenLiveOffset = 0;
+		this.#skippedLiveKeys.clear();
+		this.#skippedCommitKey = undefined;
+		this.#lastUnblockAt = 0;
+		this.#botBusy = false;
+		this.#botWorking = false;
+		this.#transcribing = false;
+		this.#recentSpoken = [];
+
+		this.mode = "off";
+		this.phase = "off";
+		this.muted = false;
+		this.level = 0;
+		this.caption = "";
+		this.error = undefined;
+		this.audioBlocked = false;
+		this.#onChange();
+	}
+
+	/** Clears transient error notice without touching active mode. */
+	clearError(): void {
+		if (this.audioBlocked) return;
+		if (this.#errorTimer !== undefined) {
+			clearTimeout(this.#errorTimer);
+			this.#errorTimer = undefined;
+		}
+		if (this.error !== undefined) {
+			this.error = undefined;
+			if (this.phase === "error") this.phase = "off";
+			this.#onChange();
+		}
+	}
+
+	/** Processes a conversation view update (also callable in unit tests). */
+	handleViewSnapshot(view: unknown): void {
+		if (this.mode !== "realtime") return;
+		const snap = extractLiveAssistantSnapshot(view);
+		this.#botBusy = snap.busy || snap.live !== undefined;
+		this.#botWorking = snap.working;
+		this.#currentLiveKey = snap.live?.key;
+
+		if (!this.#baselineInitialized) {
+			this.#baselineInitialized = true;
+			this.#lastCommittedId = snap.maxEntryId;
+			this.#baselineLiveKey = snap.live?.key;
+			if (snap.live !== undefined) {
+				this.#skippedLiveKeys.add(snap.live.key);
+				this.#skippedCommitKey = snap.live.key;
+			}
+			this.#recomputePhase();
+			return;
+		}
+
+		// Settle committed entries BEFORE reading snap.live so folded Chord snapshots
+		// (committed turn N + streaming turn N+1) never leak skip markers or clobber N+1's cursor.
+		const newlyCommitted = snap.committed.filter((entry) => entry.id > this.#lastCommittedId);
+		if (newlyCommitted.length > 0) {
+			const maxSeen = newlyCommitted.reduce((m, e) => Math.max(m, e.id), this.#lastCommittedId);
+			this.#lastCommittedId = maxSeen;
+			if (this.#skippedCommitKey !== undefined) {
+				this.#skippedCommitKey = undefined;
+			} else {
+				const newest = newlyCommitted.at(-1);
+				if (newest !== undefined && newest.stopReason !== "aborted" && newest.text.trim().length > 0) {
+					const startOffset =
+						newlyCommitted.length === 1 &&
+						this.#spokenLiveKey !== undefined &&
+						newest.text.length >= this.#spokenLiveOffset
+							? this.#spokenLiveOffset
+							: 0;
+					const { sentences } = extractReadySentences(newest.text, startOffset, true);
+					if (sentences.length > 0) {
+						this.#enqueueSentences(sentences);
+					}
+				}
+			}
+			this.#spokenLiveKey = undefined;
+			this.#spokenLiveOffset = 0;
+			this.#baselineLiveKey = undefined;
+		} else {
+			if (snap.maxEntryId > this.#lastCommittedId) {
+				this.#lastCommittedId = snap.maxEntryId;
+			}
+			// If an interrupted/aborted run went idle without appending an assistant entry,
+			// clear its skip marker so the next turn's short reply committing directly isn't swallowed.
+			if (!snap.busy && snap.live === undefined) {
+				this.#skippedCommitKey = undefined;
+				this.#spokenLiveKey = undefined;
+				this.#spokenLiveOffset = 0;
+				this.#baselineLiveKey = undefined;
+			}
+		}
+
+		if (snap.live !== undefined) {
+			if (snap.live.key !== this.#baselineLiveKey && !this.#skippedLiveKeys.has(snap.live.key)) {
+				if (snap.live.key !== this.#spokenLiveKey) {
+					this.#spokenLiveKey = snap.live.key;
+					this.#spokenLiveOffset = 0;
+					this.#skippedCommitKey = undefined;
+				}
+				const { sentences, nextOffset } = extractReadySentences(
+					snap.live.text,
+					this.#spokenLiveOffset,
+					snap.live.closed,
+				);
+				if (nextOffset !== this.#spokenLiveOffset) {
+					this.#spokenLiveOffset = nextOffset;
+				}
+				if (sentences.length > 0) {
+					this.#enqueueSentences(sentences);
+				}
+			}
+		}
+
+		this.#recomputePhase();
+	}
+
+	/**
+	 * Processes a single decoded final transcript according to the active mode.
+	 * Public so deterministic unit tests can verify echo filtering, whole-utterance stop commands,
+	 * and strict non-rearm without mocking Web Audio hardware.
+	 */
+	async handleFinalTranscript(rawText: string, expectedMode: ComposerVoiceMode, expectedGen: number): Promise<void> {
+		if (this.#sessionGen !== expectedGen || this.mode !== expectedMode) return;
+		const spoken = rawText.trim();
+		const wasDucked = this.#bargeIn === "ducked";
+		const wasBargeIn = this.#bargeIn !== "none";
+		const strictSpeakerCheck = wasDucked || this.#overlappedSpeakerTts;
+		this.#overlappedSpeakerTts = false;
+		if (spoken.length === 0 || isWhisperHallucination(spoken)) {
+			this.caption = "";
+			if (expectedMode === "dictate") {
+				this.stop();
+			} else if (wasDucked && this.#speaking) {
+				this.#restoreFromDuck();
+			} else {
+				this.#bargeIn = "none";
+				this.#recomputePhase();
+			}
+			return;
+		}
+
+		if (expectedMode === "dictate") {
+			const sink = this.#dictateSink;
+			sink?.insert(spoken);
+			if (!this.#isCoarsePointer()) {
+				sink?.focus();
+			}
+			this.stop();
+			return;
+		}
+
+		// Realtime mode: validate transcript against fillers and echo rules (stricter when utterance overlapped speaker TTS).
+		const wornHeadset = this.#effectiveWornHeadset();
+		if (strictSpeakerCheck) {
+			if (!isConfirmedBargeInTranscript(spoken, this.#recentSpokenTexts(), wornHeadset)) {
+				this.caption = "";
+				if (wasDucked && this.#speaking) this.#restoreFromDuck();
+				else {
+					this.#bargeIn = "none";
+					this.#recomputePhase();
+				}
+				return;
+			}
+		} else {
+			if (!meaningfulTranscript(spoken)) {
+				this.caption = "";
+				this.#bargeIn = "none";
+				this.#recomputePhase();
+				return;
+			}
+			if (!wornHeadset && this.#isWithinEchoTail() && isEcho(spoken, this.#recentSpokenTexts())) {
+				this.caption = "";
+				this.#bargeIn = "none";
+				this.#recomputePhase();
+				return;
+			}
+		}
+
+		// Whole-utterance stop command stops TTS + aborts running agent without sending a chat message.
+		if (isStopVoiceCommand(spoken)) {
+			this.caption = "";
+			this.#clearDuckTimer();
+			this.#clearBargeInDetector();
+			this.#bargeIn = "none";
+			const wasSpeaking = this.#speaking;
+			this.#stopSpeaking(wasSpeaking);
+			if (this.#currentLiveKey !== undefined) {
+				this.#skippedLiveKeys.add(this.#currentLiveKey);
+				this.#skippedCommitKey = this.#currentLiveKey;
+			}
+			const chat = this.#getChat();
+			if (chat !== undefined && (this.#botBusy || this.#botWorking)) {
+				void chat.stop().catch((err: unknown) => {
+					this.#reportError(err instanceof Error ? err.message : "Failed to stop agent");
+				});
+			}
+			this.#recomputePhase();
+			return;
+		}
+
+		const chat = this.#getChat();
+		if (chat === undefined) {
+			this.caption = "";
+			if (wasDucked && this.#speaking) {
+				this.#restoreFromDuck();
+			} else {
+				this.#bargeIn = "none";
+				this.#recomputePhase();
+			}
+			return;
+		}
+
+		this.caption = "";
+		const wasSpeaking = this.#speaking;
+		if (wasBargeIn || wasSpeaking) {
+			this.#cutTtsForBargeIn();
+			if (wasSpeaking && !wornHeadset) {
+				this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
+			}
+		}
+		this.#bargeIn = "none";
+		this.#botBusy = true;
+		this.#recomputePhase();
+
+		try {
+			await chat.send(spoken, uuidv7());
+		} catch (err) {
+			if (this.#sessionGen === expectedGen && this.mode === "realtime") {
+				this.#botBusy = false;
+				this.#reportError(err instanceof Error ? err.message : "Failed to send spoken message");
+			}
+		}
+	}
+
+	/** Feeds a single PCM capture frame through the active VAD, barge-in detector, and partial scheduler. */
+	processCaptureFrame(frame: Float32Array, sampleRate: number): void {
+		if (this.mode === "off" || this.muted || this.#transcribing) {
+			if (!this.#speaking) this.level = 0;
+			return;
+		}
+		this.#captureSampleRate = sampleRate;
+
+		// While TTS is playing in realtime mode, run B1-hybrid barge-in instead of blind mic gating.
+		if (this.mode === "realtime" && this.#speaking) {
+			this.#processSpeakingFrame(frame, sampleRate);
+			return;
+		}
+
+		if (this.mode === "dictate") {
+			this.#dictateRawChunks.push(frame);
+		}
+
+		const obs = this.#vad.observe(frame, sampleRate, this.#now());
+		this.level = obs.level;
+
+		if (obs.kind === "speech_start") {
+			this.#turnGen += 1;
+			this.#partialSeq = 0;
+			this.caption = "";
+			this.#startPartialLoop(PARTIAL_INTERVAL_MS);
+			this.#recomputePhase();
+			return;
+		}
+
+		if (obs.kind === "speech_end") {
+			const captured = obs.chunks;
+			if (this.mode === "dictate") {
+				void this.#finishDictate(false, captured);
+			} else if (this.mode === "realtime") {
+				void this.#finalizeLocalUtterance(captured, sampleRate, "realtime");
+			}
+			return;
+		}
+
+		if (
+			this.mode === "realtime" &&
+			obs.kind === "quiet" &&
+			!this.#vad.speechActive &&
+			(this.#bargeIn !== "none" || this.#partialTimer !== undefined || this.phase === "hearing")
+		) {
+			this.#turnGen += 1;
+			this.#bargeIn = "none";
+			this.#overlappedSpeakerTts = false;
+			this.#abortPartialStt();
+			this.caption = "";
+			this.#recomputePhase();
+			return;
+		}
+
+		if (this.mode === "dictate" && this.#partialTimer === undefined) {
+			// Ensure dictate still polls partials if user speaks very softly below VAD open threshold.
+			const totalSamples = this.#dictateRawChunks.reduce((acc, c) => acc + c.length, 0);
+			if (totalSamples >= sampleRate * PARTIAL_MIN_AUDIO_SEC) {
+				this.#startPartialLoop(PARTIAL_INTERVAL_MS);
+			}
+		}
+	}
+
+	#effectiveWornHeadset(): boolean {
+		return this.#isWornHeadsetOverride !== undefined ? this.#isWornHeadsetOverride() : this.#isWornHeadset;
+	}
+
+	#clearBargeInDetector(): void {
+		this.#bargeInOnsetMs = 0;
+		this.#bargeInPreRoll.length = 0;
+		this.#micEnv.reset();
+	}
+
+	#clearDuckTimer(): void {
+		if (this.#duckTimeoutTimer !== undefined) {
+			clearTimeout(this.#duckTimeoutTimer);
+			this.#duckTimeoutTimer = undefined;
+		}
+	}
+
+	#armDuckTimeout(): void {
+		const duckGen = this.#sessionGen;
+		const duckTurnGen = this.#turnGen;
+		this.#clearDuckTimer();
+		this.#duckTimeoutTimer = setTimeout(() => {
+			if (
+				this.#sessionGen === duckGen &&
+				this.#turnGen === duckTurnGen &&
+				this.#bargeIn === "ducked" &&
+				!this.#transcribing
+			) {
+				this.#restoreFromDuck();
+			}
+		}, this.#duckConfirmTimeoutMs);
+	}
+
+	/** Cuts TTS for confirmed voice barge-in WITHOUT wiping the in-progress VAD utterance or partial loop. */
+	#cutTtsForBargeIn(): void {
+		this.#clearDuckTimer();
+		this.#clearBargeInDetector();
+		this.#bargeIn = "confirmed";
+		this.#vad.ensureMinVoiced();
+		this.#stopSpeaking(false);
+		if (this.#currentLiveKey !== undefined) {
+			this.#skippedLiveKeys.add(this.#currentLiveKey);
+			this.#skippedCommitKey = this.#currentLiveKey;
+		}
+		if (this.#partialTimer !== undefined) {
+			this.#stopPartialLoop();
+			this.#startPartialLoop(PARTIAL_INTERVAL_MS);
+		}
+		this.#recomputePhase();
+	}
+
+	/** Restores ducked TTS smoothly after a false barge-in trigger (cough, bump, or pure echo). */
+	#restoreFromDuck(): void {
+		this.#turnGen += 1;
+		this.#clearDuckTimer();
+		this.#clearBargeInDetector();
+		this.#bargeIn = "none";
+		this.#overlappedSpeakerTts = false;
+		this.#abortPartialStt();
+		this.#vad.flushUtterance();
+		this.caption = "";
+		sharedPlayback.setDuck(this.#owner, 1, 120);
+		this.#recomputePhase();
+	}
+
+	#processSpeakingFrame(frame: Float32Array, sampleRate: number): void {
+		// Already ducked & capturing candidate utterance: flow straight through AdaptiveVad.
+		if (this.#bargeIn === "ducked") {
+			const obs = this.#vad.observe(frame, sampleRate, this.#now());
+			this.level = obs.level;
+			if (obs.kind === "speech_end") {
+				this.#clearDuckTimer();
+				void this.#finalizeLocalUtterance(obs.chunks, sampleRate, "realtime");
+			} else if (obs.kind === "quiet" && !this.#vad.speechActive) {
+				this.#restoreFromDuck();
+			}
+			return;
+		}
+
+		const wornHeadset = this.#effectiveWornHeadset();
+		const isLocalTts = this.#activeTtsBackend === "local";
+		// Browser speechSynthesis has no reference audio or mid-utterance ducking: allow worn-headset cut only.
+		if (!isLocalTts && !wornHeadset) {
+			this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
+			return;
+		}
+
+		let sumSq = 0;
+		for (let i = 0; i < frame.length; i++) sumSq += frame[i]! * frame[i]!;
+		const rms = Math.sqrt(sumSq / Math.max(1, frame.length));
+		const frameMs = (frame.length / Math.max(1, sampleRate)) * 1000;
+
+		const requiredOnsetMs = wornHeadset ? BARGE_IN_ONSET_MS_HEADSET : BARGE_IN_ONSET_MS_SPEAKER;
+		const preRollMs = (wornHeadset ? BARGE_IN_PRE_ROLL_MS_HEADSET : BARGE_IN_PRE_ROLL_MS_SPEAKER) + requiredOnsetMs;
+		const maxPreRollFrames = Math.max(2, Math.ceil(preRollMs / Math.max(1, frameMs)));
+		this.#bargeInPreRoll.push(frame);
+		if (this.#bargeInPreRoll.length > maxPreRollFrames) this.#bargeInPreRoll.shift();
+
+		if (!wornHeadset) {
+			const micBins = this.#micEnv.pushFrame(frame, sampleRate);
+			if (sharedPlayback.effectiveVolume > 0) {
+				const corr = sharedPlayback.envelope.maxCorrelationWithMic(micBins, sharedPlayback.playbackTime);
+				if (corr >= BARGE_IN_ECHO_CORR_THRESHOLD) {
+					this.#bargeInOnsetMs = Math.max(0, this.#bargeInOnsetMs - frameMs);
+					return;
+				}
+			}
+		}
+
+		const threshold = bargeInRmsThreshold(this.#vad.floor, wornHeadset);
+		if (rms >= threshold) {
+			this.#bargeInOnsetMs += frameMs;
+		} else {
+			this.#bargeInOnsetMs = Math.max(0, this.#bargeInOnsetMs - frameMs);
+		}
+
+		if (this.#bargeInOnsetMs < requiredOnsetMs) return;
+
+		const seedChunks = [...this.#bargeInPreRoll];
+		const onsetMs = this.#bargeInOnsetMs;
+		this.#clearBargeInDetector();
+		this.#turnGen += 1;
+		this.#partialSeq = 0;
+		this.caption = "";
+
+		if (wornHeadset) {
+			// Once worn headset cuts TTS, treat onset as min-voiced so crisp short stop commands aren't dropped.
+			this.#vad.beginSpeechFrom(seedChunks, Math.max(onsetMs, VAD_MIN_VOICED_MS));
+			this.#cutTtsForBargeIn();
+			this.#startPartialLoop(PARTIAL_INTERVAL_MS);
+			void this.#firePartialStt();
+			return;
+		}
+
+		// Speaker / unknown output: keep raw onsetMs so brief <200ms coughs auto-discard and restore duck cleanly.
+		this.#vad.beginSpeechFrom(seedChunks, onsetMs);
+		this.#bargeIn = "ducked";
+		this.#overlappedSpeakerTts = true;
+		sharedPlayback.setDuck(this.#owner, BARGE_IN_DUCK_FACTOR, 25);
+		this.#startPartialLoop(BARGE_IN_DUCK_PARTIAL_MS);
+		void this.#firePartialStt();
+		this.#armDuckTimeout();
+		this.#recomputePhase();
+	}
+
+	#startDictate(sink: DictateSink): void {
+		const gen = ++this.#sessionGen;
+		this.#turnGen += 1;
+		this.mode = "dictate";
+		this.muted = false;
+		this.error = undefined;
+		this.caption = "";
+		this.audioBlocked = false;
+		this.#dictateSink = sink;
+		this.#dictateRawChunks = [];
+		this.#vad = new AdaptiveVad({ silenceMs: VAD_DICTATE_SILENCE_MS });
+		this.#recomputePhase();
+		void this.#openCapture(gen);
+	}
+
+	#startRealtime(): void {
+		const gen = ++this.#sessionGen;
+		this.#turnGen += 1;
+		this.mode = "realtime";
+		this.muted = false;
+		this.error = undefined;
+		this.caption = "";
+		this.audioBlocked = false;
+		this.#baselineInitialized = false;
+		this.#baselineLiveKey = undefined;
+		this.#currentLiveKey = undefined;
+		this.#spokenLiveKey = undefined;
+		this.#spokenLiveOffset = 0;
+		this.#skippedLiveKeys.clear();
+		this.#skippedCommitKey = undefined;
+		this.#lastUnblockAt = 0;
+		this.#bargeIn = "none";
+		this.#overlappedSpeakerTts = false;
+		this.#recentSpoken = [];
+		this.#vad = new AdaptiveVad({ silenceMs: VAD_SILENCE_MS });
+
+		// CRITICAL (iOS Safari): unlock shared playback AudioContext synchronously BEFORE awaiting getUserMedia.
+		sharedPlayback.unlockSync(this.#getPrefs().volume);
+		sharedPlayback.claim(this.#owner, {
+			onLevel: (lvl) => {
+				if (this.#speaking && this.#bargeIn === "none") this.level = lvl;
+			},
+			onStalled: () => {
+				if (this.mode === "realtime") this.#markAudioBlocked();
+			},
+			onDrained: () => {
+				if (this.mode === "realtime" && !this.#ttsDraining && this.#ttsQueue.length === 0) {
+					this.#finishSpeaking(this.#speakGen);
+				}
+			},
+			onStateRunning: () => {
+				if (this.mode === "realtime" && this.audioBlocked) {
+					this.audioBlocked = false;
+					this.error = undefined;
+					this.#maybeRestartWebSpeech();
+					this.#recomputePhase();
+				}
+			},
+		});
+
+		this.#attachGlobalListeners();
+		void this.#acquireWakeLock();
+		this.rebind();
+		this.#recomputePhase();
+		void this.#openCapture(gen);
+	}
+
+	async #openCapture(gen: number): Promise<void> {
+		if (this.#openCaptureOverride !== undefined) {
+			this.#openCaptureOverride();
+			return;
+		}
+		const captureGen = ++this.#captureGen;
+		const status = this.#getStatus();
+		const hasMedia = typeof navigator !== "undefined" && typeof navigator.mediaDevices?.getUserMedia === "function";
+
+		if (status?.stt.available === true && hasMedia) {
+			this.#captureKind = "local";
+			try {
+				const wanted = await this.#wantedEchoCancellation();
+				if (this.#sessionGen !== gen || this.#captureGen !== captureGen || this.#isOff() || this.muted) {
+					return;
+				}
+				this.#echoCancellation = wanted;
+				const chosenMic = this.#getPrefs().micDeviceId.trim();
+				const stream = await this.#openMicStream(wanted, chosenMic);
+				if (this.#sessionGen !== gen || this.#captureGen !== captureGen || this.#isOff() || this.muted) {
+					for (const track of stream.getTracks()) track.stop();
+					return;
+				}
+				this.#appliedMicDeviceId = chosenMic;
+				this.#attachMicStream(stream, gen);
+			} catch (err) {
+				if (this.#sessionGen !== gen || this.#captureGen !== captureGen) return;
+				this.#fail(microphoneErrorMessage(err));
+			}
+			return;
+		}
+
+		// Fallback path when local STT daemon is offline or getUserMedia unavailable: browser Web Speech API.
+		// Record captureKind before the speaking guard so unmuting mid-TTS still resumes Web Speech after TTS ends.
+		this.#captureKind = "webspeech";
+		if (this.mode === "realtime" && this.#speaking) return;
+		this.#startWebSpeech(gen);
+	}
+
+	async #wantedEchoCancellation(): Promise<boolean> {
+		try {
+			if (typeof navigator === "undefined" || typeof navigator.mediaDevices?.enumerateDevices !== "function") {
+				return true;
+			}
+			const list = (await navigator.mediaDevices.enumerateDevices()) as readonly AudioDeviceLike[];
+			return echoCancellationFor(list);
+		} catch {
+			return true;
+		}
+	}
+
+	async #openMicStream(echoCancellation: boolean, chosenMic: string): Promise<MediaStream> {
+		const constraints: MediaTrackConstraints = {
+			channelCount: { ideal: 1 },
+			echoCancellation: { ideal: echoCancellation },
+			noiseSuppression: { ideal: false },
+			autoGainControl: { ideal: false },
+			...(chosenMic.length > 0 ? { deviceId: { ideal: chosenMic } } : {}),
+		};
+		const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints, video: false });
+		const [track] = stream.getAudioTracks();
+		await track?.applyConstraints(constraints).catch(() => {});
+		return stream;
+	}
+
+	async #refreshHeadsetStatus(stream: MediaStream | undefined, gen: number, captureGen: number): Promise<void> {
+		const refreshGen = ++this.#headsetRefreshGen;
+		const activeLabel = stream?.getAudioTracks()[0]?.label;
+		let list: readonly AudioDeviceLike[] = [];
+		try {
+			if (typeof navigator !== "undefined" && typeof navigator.mediaDevices?.enumerateDevices === "function") {
+				list = (await navigator.mediaDevices.enumerateDevices()) as readonly AudioDeviceLike[];
+			}
+		} catch {
+			list = [];
+		}
+		if (
+			this.#sessionGen !== gen ||
+			this.#captureGen !== captureGen ||
+			this.#headsetRefreshGen !== refreshGen ||
+			this.#isOff() ||
+			this.muted
+		) {
+			return;
+		}
+		this.#isWornHeadset = isWornHeadsetDevice(list, activeLabel);
+	}
+
+	#attachMicStream(stream: MediaStream, gen: number): void {
+		this.#releaseMicHardware();
+		const Ctor =
+			typeof window !== "undefined"
+				? (window.AudioContext ??
+					(window as unknown as { readonly webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
+				: undefined;
+		if (Ctor === undefined) {
+			for (const track of stream.getTracks()) track.stop();
+			this.#fail("Audio capture is unavailable in this browser.");
+			return;
+		}
+
+		let micCtx: AudioContext | undefined;
+		let source: MediaStreamAudioSourceNode;
+		let processor: ScriptProcessorNode;
+		let silentGain: GainNode;
+		try {
+			micCtx = new Ctor();
+			source = micCtx.createMediaStreamSource(stream);
+			processor = micCtx.createScriptProcessor(CAPTURE_BUFFER_SIZE, 1, 1);
+			silentGain = micCtx.createGain();
+			silentGain.gain.value = 0;
+		} catch {
+			if (micCtx !== undefined) void micCtx.close().catch(() => {});
+			for (const track of stream.getTracks()) track.stop();
+			this.#fail("Audio capture initialization failed.");
+			return;
+		}
+
+		if (!isAudioContextRunning(micCtx)) {
+			void micCtx.resume().catch(() => {});
+		}
+		micCtx.onstatechange = () => {
+			if (this.#sessionGen === gen && this.mode === "realtime") {
+				void this.#checkContexts();
+			}
+		};
+
+		this.#captureSampleRate = micCtx.sampleRate;
+		processor.onaudioprocess = (event) => {
+			if (this.#sessionGen !== gen || this.mode === "off" || this.muted) return;
+			const input = new Float32Array(event.inputBuffer.getChannelData(0));
+			this.processCaptureFrame(input, event.inputBuffer.sampleRate);
+		};
+
+		source.connect(processor);
+		processor.connect(silentGain);
+		silentGain.connect(micCtx.destination);
+
+		this.#micStream = stream;
+		this.#micCtx = micCtx;
+		this.#micSource = source;
+		this.#micProcessor = processor;
+		this.#micSilentGain = silentGain;
+		void this.#refreshHeadsetStatus(stream, gen, this.#captureGen);
+
+		if (this.mode === "dictate") {
+			this.#maxRecordTimer = setTimeout(() => {
+				if (this.#sessionGen === gen && this.mode === "dictate") {
+					void this.#finishDictate(true);
+				}
+			}, MAX_RECORD_SECONDS * 1000);
+		}
+		this.#recomputePhase();
+	}
+
+	readonly #isOff = (): boolean => this.mode === "off";
+
+	#followAudioOutput(): void {
+		this.#reopeningMic = this.#reopeningMic.then(async () => {
+			if (this.#isOff() || this.muted || this.#micCtx === undefined || this.#micProcessor === undefined) {
+				return;
+			}
+			const gen = this.#sessionGen;
+			const captureGen = this.#captureGen;
+			await this.#refreshHeadsetStatus(this.#micStream, gen, captureGen);
+			const wanted = await this.#wantedEchoCancellation();
+			if (
+				wanted === this.#echoCancellation ||
+				this.#sessionGen !== gen ||
+				this.#captureGen !== captureGen ||
+				this.#isOff() ||
+				this.muted ||
+				this.#micCtx === undefined ||
+				this.#micProcessor === undefined
+			) {
+				return;
+			}
+			const chosenMic = this.#getPrefs().micDeviceId.trim();
+			let nextStream: MediaStream;
+			try {
+				nextStream = await this.#openMicStream(wanted, chosenMic);
+			} catch {
+				return;
+			}
+			if (
+				this.#sessionGen !== gen ||
+				this.#captureGen !== captureGen ||
+				this.#isOff() ||
+				this.muted ||
+				this.#micCtx === undefined ||
+				this.#micProcessor === undefined
+			) {
+				for (const track of nextStream.getTracks()) track.stop();
+				return;
+			}
+			try {
+				const nextSource = this.#micCtx.createMediaStreamSource(nextStream);
+				nextSource.connect(this.#micProcessor);
+				this.#micSource?.disconnect();
+				for (const track of this.#micStream?.getTracks() ?? []) track.stop();
+				this.#micSource = nextSource;
+				this.#micStream = nextStream;
+				this.#echoCancellation = wanted;
+				this.#appliedMicDeviceId = chosenMic;
+				this.#vad.resetAll();
+				await this.#refreshHeadsetStatus(nextStream, gen, captureGen);
+			} catch {
+				for (const track of nextStream.getTracks()) track.stop();
+			}
+		}).catch(() => {});
+	}
+
+	#releaseMicHardware(): void {
+		if (this.#maxRecordTimer !== undefined) {
+			clearTimeout(this.#maxRecordTimer);
+			this.#maxRecordTimer = undefined;
+		}
+		if (this.#micProcessor !== undefined) {
+			this.#micProcessor.onaudioprocess = null;
+			try {
+				this.#micProcessor.disconnect();
+			} catch {
+				// Ignore already disconnected processor.
+			}
+			this.#micProcessor = undefined;
+		}
+		try {
+			this.#micSource?.disconnect();
+		} catch {
+			// Ignore already disconnected source.
+		}
+		this.#micSource = undefined;
+		try {
+			this.#micSilentGain?.disconnect();
+		} catch {
+			// Ignore already disconnected gain.
+		}
+		this.#micSilentGain = undefined;
+		for (const track of this.#micStream?.getTracks() ?? []) {
+			track.stop();
+		}
+		this.#micStream = undefined;
+		if (this.#micCtx !== undefined) {
+			this.#micCtx.onstatechange = null;
+			void this.#micCtx.close().catch(() => {});
+			this.#micCtx = undefined;
+		}
+	}
+
+	#startPartialLoop(intervalMs = PARTIAL_INTERVAL_MS): void {
+		if (this.#partialTimer !== undefined) return;
+		const gen = this.#sessionGen;
+		this.#partialTimer = setInterval(() => {
+			if (this.#sessionGen !== gen || this.mode === "off" || this.muted || this.#transcribing) {
+				this.#stopPartialLoop();
+				return;
+			}
+			void this.#firePartialStt();
+		}, intervalMs);
+	}
+
+	#stopPartialLoop(): void {
+		if (this.#partialTimer !== undefined) {
+			clearInterval(this.#partialTimer);
+			this.#partialTimer = undefined;
+		}
+	}
+
+	#abortPartialStt(): void {
+		this.#stopPartialLoop();
+		if (this.#partialAbort !== undefined) {
+			this.#partialAbort.abort();
+			this.#partialAbort = undefined;
+		}
+		this.#partialInFlight = false;
+	}
+
+	#abortFinalStt(): void {
+		if (this.#finalAbort !== undefined) {
+			this.#finalAbort.abort();
+			this.#finalAbort = undefined;
+		}
+		this.#transcribing = false;
+	}
+
+	/** Fires one bounded single-flight rolling `?partial=1` STT request for live caption updates. */
+	async #firePartialStt(): Promise<void> {
+		if (this.#partialInFlight || this.#transcribing || this.mode === "off" || this.muted || this.audioBlocked) return;
+		const sourceChunks = this.#vad.speechActive
+			? this.#vad.activeChunks
+			: this.mode === "dictate"
+				? this.#dictateRawChunks
+				: [];
+		if (sourceChunks.length === 0) return;
+		const sampleRate = this.#captureSampleRate;
+		const totalSamples = sourceChunks.reduce((acc, c) => acc + c.length, 0);
+		if (totalSamples < sampleRate * PARTIAL_MIN_AUDIO_SEC) return;
+
+		const mySessionGen = this.#sessionGen;
+		const myTurnGen = this.#turnGen;
+		const myPartialSeq = ++this.#partialSeq;
+		const clipped = tailChunks(sourceChunks, sampleRate, PARTIAL_WINDOW_SEC);
+		const wav = encodeWav16kMono(clipped, sampleRate);
+		const langCode = this.#getPrefs().lang.slice(0, 2).toLowerCase();
+
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), PARTIAL_TIMEOUT_MS);
+		this.#partialAbort = controller;
+		this.#partialInFlight = true;
+
+		try {
+			const res = await this.#fetchFn(`${VOICE_STT_PATH}?lang=${encodeURIComponent(langCode)}&partial=1`, {
+				method: "POST",
+				headers: { ...this.#headersFn(), "Content-Type": "audio/wav" },
+				body: wav.slice(),
+				signal: controller.signal,
+			});
+			if (
+				controller.signal.aborted ||
+				this.#sessionGen !== mySessionGen ||
+				this.#turnGen !== myTurnGen ||
+				this.#partialSeq !== myPartialSeq ||
+				this.#isOff()
+			) {
+				return;
+			}
+			if (!res.ok) return;
+			const data = (await res.json()) as { readonly text?: unknown; readonly skipped?: unknown };
+			if (data.skipped === true) return;
+			if (
+				controller.signal.aborted ||
+				this.#sessionGen !== mySessionGen ||
+				this.#turnGen !== myTurnGen ||
+				this.#partialSeq !== myPartialSeq ||
+				this.#isOff()
+			) {
+				return;
+			}
+			const partial = typeof data.text === "string" ? data.text.trim() : "";
+			if (partial.length > 0 && !isWhisperHallucination(partial)) {
+				if (this.#bargeIn === "ducked" || this.#bargeIn === "pending") {
+					if (isConfirmedBargeInTranscript(partial, this.#recentSpokenTexts(), this.#effectiveWornHeadset())) {
+						this.#cutTtsForBargeIn();
+						this.caption = partial;
+						this.#onChange();
+					}
+					return;
+				}
+				this.caption = partial;
+				this.#onChange();
+			}
+		} catch {
+			// Partials are best-effort; final STT handles authoritative transcription & errors.
+		} finally {
+			clearTimeout(timeout);
+			if (this.#partialAbort === controller) {
+				this.#partialAbort = undefined;
+				this.#partialInFlight = false;
+			}
+		}
+	}
+
+	async #finishDictate(manualStop: boolean, vadChunks?: readonly Float32Array[]): Promise<void> {
+		if (this.mode !== "dictate") return;
+		if (this.#recognition !== undefined) {
+			if (manualStop) {
+				try {
+					this.#recognition.stop();
+				} catch {
+					this.stop();
+				}
+			}
+			return;
+		}
+		const chunks = vadChunks && vadChunks.length > 0 ? vadChunks : this.#dictateRawChunks;
+		const sampleRate = this.#captureSampleRate;
+		this.#releaseMicHardware();
+		this.#dictateRawChunks = [];
+		if (chunks.length === 0) {
+			this.stop();
+			return;
+		}
+		await this.#finalizeLocalUtterance(chunks, sampleRate, "dictate");
+	}
+
+	async #finalizeLocalUtterance(
+		chunks: readonly Float32Array[],
+		sampleRate: number,
+		expectedMode: "dictate" | "realtime",
+	): Promise<void> {
+		const mySessionGen = this.#sessionGen;
+		// Advance turnGen and abort any in-flight partial so late partial responses can never overwrite state.
+		this.#turnGen += 1;
+		this.#abortPartialStt();
+		this.#abortFinalStt();
+
+		const langCode = this.#getPrefs().lang.slice(0, 2).toLowerCase();
+		const controller = new AbortController();
+		let timedOut = false;
+		const timeout = setTimeout(() => {
+			timedOut = true;
+			controller.abort();
+		}, this.#finalTimeoutMs);
+		this.#finalAbort = controller;
+		this.#transcribing = true;
+		this.#recomputePhase();
+
+		const reportFailure = (msg: string) => {
+			if (expectedMode === "dictate") this.#fail(msg);
+			else {
+				if (this.#bargeIn === "ducked" && this.#speaking) this.#restoreFromDuck();
+				else {
+					this.#bargeIn = "none";
+					this.#overlappedSpeakerTts = false;
+					this.caption = "";
+				}
+				this.#reportError(msg);
+			}
+		};
+
+		try {
+			const wav = await resampleChunksTo16kWav(chunks, sampleRate);
+			if (this.#sessionGen !== mySessionGen || this.mode !== expectedMode) return;
+			if (timedOut) {
+				reportFailure("Local STT timed out.");
+				return;
+			}
+			if (controller.signal.aborted) return;
+			const res = await this.#fetchFn(`${VOICE_STT_PATH}?lang=${encodeURIComponent(langCode)}`, {
+				method: "POST",
+				headers: { ...this.#headersFn(), "Content-Type": "audio/wav" },
+				body: wav.slice(),
+				signal: controller.signal,
+			});
+			if (this.#sessionGen !== mySessionGen || this.mode !== expectedMode) return;
+			if (timedOut) {
+				reportFailure("Local STT timed out.");
+				return;
+			}
+			if (controller.signal.aborted) return;
+			if (!res.ok) {
+				reportFailure(`Local STT failed (${res.status})`);
+				return;
+			}
+			const data = (await res.json()) as { readonly text?: unknown };
+			if (this.#sessionGen !== mySessionGen || this.mode !== expectedMode) return;
+			if (timedOut) {
+				reportFailure("Local STT timed out.");
+				return;
+			}
+			if (controller.signal.aborted) return;
+			const spoken = typeof data.text === "string" ? data.text.trim() : "";
+			clearTimeout(timeout);
+			if (this.#finalAbort === controller) {
+				this.#finalAbort = undefined;
+			}
+			this.#transcribing = false;
+			await this.handleFinalTranscript(spoken, expectedMode, mySessionGen);
+		} catch (err) {
+			if (this.#sessionGen !== mySessionGen || this.mode !== expectedMode) return;
+			if (timedOut) {
+				reportFailure("Local STT timed out.");
+				return;
+			}
+			if (controller.signal.aborted || (err as { readonly name?: string })?.name === "AbortError") return;
+			reportFailure(err instanceof Error ? err.message : "Local STT failed");
+		} finally {
+			clearTimeout(timeout);
+			if (this.#finalAbort === controller) {
+				this.#finalAbort = undefined;
+				this.#transcribing = false;
+				if (this.#bargeIn === "ducked" && this.#speaking && this.mode === "realtime") {
+					this.#restoreFromDuck();
+				} else {
+					this.#bargeIn = "none";
+					this.#overlappedSpeakerTts = false;
+					if (this.mode !== "off") this.#recomputePhase();
+				}
+			}
+		}
+	}
+
+	#startWebSpeech(gen: number): void {
+		const SpeechCtor = getSpeechRecognitionCtor();
+		if (SpeechCtor === undefined) {
+			this.#fail("Browser dictation isn't available here (use Safari/Chrome over HTTPS or enable local STT).");
+			return;
+		}
+		let rec: SpeechRecognitionLike;
+		try {
+			rec = new SpeechCtor();
+		} catch {
+			this.#fail("Browser dictation failed to initialize.");
+			return;
+		}
+
+		const activeMode = this.mode;
+		rec.lang = this.#getPrefs().lang;
+		rec.continuous = false;
+		rec.interimResults = true;
+		let finalCaptured = "";
+
+		rec.onresult = (event) => {
+			if (this.#sessionGen !== gen || this.#recognition !== rec) return;
+			let interimText = "";
+			let finalText = "";
+			for (let i = 0; i < event.results.length; i++) {
+				const row = event.results[i];
+				const piece = row?.[0]?.transcript ?? "";
+				if (row?.isFinal) finalText += piece;
+				else interimText += piece;
+			}
+			finalCaptured = finalText.trim();
+			const visible = finalCaptured.length > 0 ? finalCaptured : interimText.trim();
+			if (visible.length > 0) {
+				this.caption = visible;
+				this.#recomputePhase();
+			}
+		};
+
+		rec.onerror = (event) => {
+			if (this.#sessionGen !== gen || this.#recognition !== rec) return;
+			const code = event.error ?? "";
+			// Let onend handle clean restart after no-speech or browser-initiated abort in realtime.
+			if (code === "no-speech" || code === "aborted") return;
+			this.#recognition = undefined;
+			if (code === "not-allowed" || code === "service-not-allowed") {
+				this.#fail("Microphone access is blocked for browser dictation.");
+				return;
+			}
+			const msg =
+				code === "network" ? "Browser speech recognition network error." : `Speech error (${code})`;
+			this.#fail(msg);
+		};
+
+		rec.onend = () => {
+			if (this.#recognition !== rec) return;
+			this.#recognition = undefined;
+			// Strict guard: never process or re-arm if user stopped, muted, or switched modes.
+			if (this.#sessionGen !== gen || this.mode !== activeMode || this.muted) return;
+			const spoken = finalCaptured.trim();
+			finalCaptured = "";
+			if (spoken.length > 0) {
+				void this.handleFinalTranscript(spoken, activeMode, gen).then(() => {
+					if (this.#sessionGen === gen) {
+						this.#maybeRestartWebSpeech();
+					}
+				});
+			} else if (activeMode === "dictate") {
+				this.stop();
+			} else if (this.#sessionGen === gen) {
+				this.#maybeRestartWebSpeech();
+			}
+		};
+
+		this.#recognition = rec;
+		try {
+			rec.start();
+			this.#recomputePhase();
+		} catch {
+			this.#recognition = undefined;
+			this.#fail("Browser dictation could not start.");
+		}
+	}
+
+	#stopWebSpeech(): void {
+		const rec = this.#recognition;
+		this.#recognition = undefined;
+		if (rec !== undefined) {
 			rec.onresult = null;
 			rec.onerror = null;
 			rec.onend = null;
 			try {
 				rec.abort();
 			} catch {
-				// Ignore.
+				// Ignore abort errors on stopped recognition.
 			}
 		}
-		setPhase((curr) => (curr === "listening" ? "idle" : curr));
-	}, [clearRearmTimer, releaseRecorder]);
+	}
 
-	const scheduleHandsFreeRearm = useCallback(() => {
-		clearRearmTimer();
-		if (!prefsRef.current.handsFree || micMutedRef.current) return;
-		if (statusRef.current?.stt.available !== true) return;
-		rearmTimerRef.current = setTimeout(() => {
-			rearmTimerRef.current = null;
-			if (!prefsRef.current.handsFree || micMutedRef.current) return;
-			if (botWorkingRef.current || ttsDrainingRef.current || activeSourcesRef.current.size > 0) return;
-			if (recorderRef.current !== null || recognitionRef.current !== null) return;
-			startListeningRef.current();
-		}, HANDS_FREE_REARM_MS);
-	}, [clearRearmTimer]);
-
-	const drainTtsQueue = useCallback(() => {
-		if (ttsDrainingRef.current) return;
-		if (ttsQueueRef.current.length === 0) return;
-		if (speakerMutedRef.current || !prefsRef.current.autoRead) {
-			ttsQueueRef.current = [];
+	#enqueueSentences(sentences: readonly string[]): void {
+		const clean = sentences.flatMap((s) => chunkSpeechText(s.replace(/\s+/g, " "), MAX_COALESCED_TTS_CHARS));
+		if (clean.length === 0) return;
+		// If the user already cut TTS and is still finishing their interrupting utterance, don't talk over them.
+		if (this.#bargeIn === "confirmed") {
+			if (this.#currentLiveKey !== undefined) {
+				this.#skippedLiveKeys.add(this.#currentLiveKey);
+				this.#skippedCommitKey = this.#currentLiveKey;
+			}
 			return;
 		}
+		this.#stopWebSpeech();
+		// Re-duck an unconfirmed post-TTS utterance when a follow-up sentence arrives; only reset VAD when idle ("none").
+		if (this.#bargeIn === "pending") {
+			if (this.#getStatus()?.tts.available === true) {
+				this.#bargeIn = "ducked";
+				sharedPlayback.setDuck(this.#owner, BARGE_IN_DUCK_FACTOR, 25);
+				if (this.#vad.speechActive && !this.#transcribing) {
+					this.#stopPartialLoop();
+					this.#startPartialLoop(BARGE_IN_DUCK_PARTIAL_MS);
+					this.#armDuckTimeout();
+				}
+			} else {
+				this.#bargeIn = "none";
+				this.#abortPartialStt();
+				if (!this.#transcribing) {
+					this.#overlappedSpeakerTts = false;
+					this.#turnGen += 1;
+					this.caption = "";
+				}
+				this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
+			}
+		} else if (this.#bargeIn === "none") {
+			if (this.#vad.speechActive || this.#partialTimer !== undefined || this.#partialInFlight || this.caption.length > 0) {
+				this.#turnGen += 1;
+				this.#abortPartialStt();
+				this.caption = "";
+			}
+			this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
+		}
+		this.#ttsQueue.push(...clean);
+		this.#drainTtsQueue();
+	}
 
-		ttsDrainingRef.current = true;
-		const runId = speakRunRef.current;
-		setPhase("speaking");
+	#recordSpoken(sentence: string): void {
+		this.#recentSpoken.push({ text: sentence, at: this.#now() });
+		if (this.#recentSpoken.length > SPOKEN_HISTORY_LIMIT) {
+			this.#recentSpoken.splice(0, this.#recentSpoken.length - SPOKEN_HISTORY_LIMIT);
+		}
+	}
 
-		const currentStatus = statusRef.current;
-		const activeLang = prefsRef.current.lang;
+	#recentSpokenTexts(): readonly string[] {
+		const cutoff = this.#now() - 60_000;
+		return this.#recentSpoken.filter((item) => item.at >= cutoff).map((item) => item.text);
+	}
 
-		if (currentStatus?.tts.available !== true) {
-			const nextSentence = () => {
-				if (speakRunRef.current !== runId) return;
-				const piece = ttsQueueRef.current.shift();
+	#isWithinEchoTail(): boolean {
+		return this.#speaking || this.#now() - this.#spokeAt < ECHO_TAIL_MS;
+	}
+
+	#stopSpeaking(applyEchoGuard: boolean): void {
+		this.#speakGen += 1;
+		this.#ttsQueue = [];
+		this.#ttsDraining = false;
+		this.#activeTtsBackend = "none";
+		if (this.#ttsAbort !== undefined) {
+			this.#ttsAbort.abort();
+			this.#ttsAbort = undefined;
+		}
+		sharedPlayback.stopSources(this.#owner);
+		if (typeof window !== "undefined" && "speechSynthesis" in window) {
+			window.speechSynthesis.cancel();
+		}
+		if (this.#speaking) {
+			this.#speaking = false;
+			this.#spokeAt = this.#now();
+		}
+		if (applyEchoGuard) {
+			this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
+		}
+	}
+
+	#maybeRestartWebSpeech(): void {
+		if (
+			this.mode === "realtime" &&
+			this.#captureKind === "webspeech" &&
+			!this.muted &&
+			!this.#speaking &&
+			this.#micStream === undefined &&
+			this.#recognition === undefined
+		) {
+			this.#startWebSpeech(this.#sessionGen);
+		}
+	}
+
+	#finishSpeaking(runGen: number): void {
+		if (this.#speakGen !== runGen) return;
+		this.#speaking = false;
+		this.#activeTtsBackend = "none";
+		this.#spokeAt = this.#now();
+		this.#clearBargeInDetector();
+		if (this.#bargeIn === "ducked") {
+			// TTS ended naturally while an unconfirmed utterance overlapped it: restore gain and keep it "pending"
+			// so unconfirmed coughs/echoes never silence follow-up sentences while confirmed partials still promote.
+			this.#clearDuckTimer();
+			sharedPlayback.setDuck(this.#owner, 1, 0);
+			const activeUtterance = this.#vad.speechActive || this.#transcribing;
+			this.#bargeIn = activeUtterance ? "pending" : "none";
+			this.#overlappedSpeakerTts = activeUtterance && !this.#effectiveWornHeadset();
+			if (this.#partialTimer !== undefined) {
+				this.#stopPartialLoop();
+				if (this.#bargeIn === "pending" && !this.#transcribing) {
+					this.#startPartialLoop(PARTIAL_INTERVAL_MS);
+				}
+			}
+		} else if (this.#bargeIn === "none" && !this.#vad.speechActive) {
+			// Flush preRoll and block frames for 500ms after TTS ends so speaker echo never leaks into next utterance.
+			this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
+		}
+		this.#recomputePhase();
+		this.#maybeRestartWebSpeech();
+	}
+
+	#drainTtsQueue(): void {
+		if (this.#ttsDraining || this.#ttsQueue.length === 0 || this.mode !== "realtime") return;
+		this.#ttsDraining = true;
+		this.#speaking = true;
+		const runGen = this.#speakGen;
+		const sessionGen = this.#sessionGen;
+		this.#recomputePhase();
+
+		const status = this.#getStatus();
+		const prefs = this.#getPrefs();
+
+		if (status?.tts.available !== true) {
+			this.#activeTtsBackend = "browser";
+			const nextBrowserSentence = () => {
+				if (this.#speakGen !== runGen || this.#sessionGen !== sessionGen) return;
+				const piece = this.#ttsQueue.shift();
 				if (piece === undefined) {
-					ttsDrainingRef.current = false;
-					setPhase("idle");
-					scheduleHandsFreeRearm();
+					this.#ttsDraining = false;
+					this.#finishSpeaking(runGen);
 					return;
 				}
-				setCaptionImmediate(piece);
+				this.#recordSpoken(piece);
 				if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-					nextSentence();
+					nextBrowserSentence();
 					return;
 				}
 				const utt = new SpeechSynthesisUtterance(piece);
-				utt.lang = activeLang;
-				utt.volume = clampVolume(prefsRef.current.volume);
-				const voice = pickBrowserVoice(activeLang);
+				utt.lang = prefs.lang;
+				utt.volume = clampVolume(prefs.volume);
+				const voice = pickBrowserVoice(prefs.lang);
 				if (voice !== undefined) utt.voice = voice;
-				utt.onend = () => nextSentence();
-				utt.onerror = () => nextSentence();
+				utt.onend = () => nextBrowserSentence();
+				utt.onerror = () => nextBrowserSentence();
 				window.speechSynthesis.speak(utt);
 			};
-			nextSentence();
+			nextBrowserSentence();
 			return;
 		}
 
-		const audioCtx = ensureAudioContext();
-		const gainNode = gainNodeRef.current;
-		if (audioCtx === undefined || gainNode === null) {
-			ttsDrainingRef.current = false;
-			setPhase("idle");
-			return;
-		}
-
+		this.#activeTtsBackend = "local";
 		void (async () => {
 			try {
-				if (audioCtx.state === "suspended") {
-					await audioCtx.resume().catch(() => {});
-					if (speakRunRef.current !== runId) return;
-					if (audioCtx.state === "suspended") {
-						setNotice(t("voiceTapToUnlock"));
-						ttsQueueRef.current = [];
-						ttsDrainingRef.current = false;
-						setPhase("idle");
-						return;
-					}
+				sharedPlayback.setVolume(prefs.volume);
+				const running = await sharedPlayback.ensureRunning();
+				if (this.#speakGen !== runGen || this.#sessionGen !== sessionGen) return;
+				if (!running) {
+					this.#ttsDraining = false;
+					this.#ttsQueue = [];
+					this.#markAudioBlocked();
+					return;
+				}
+				const ctx = sharedPlayback.context;
+				if (ctx === undefined) {
+					this.#ttsDraining = false;
+					this.#finishSpeaking(runGen);
+					return;
 				}
 
-				const chosenVoice = prefsRef.current.voiceId || currentStatus.tts.defaultVoice;
+				const chosenVoice = prefs.voiceId || status.tts.defaultVoice;
+				while (this.#ttsQueue.length > 0) {
+					if (this.#speakGen !== runGen || this.#sessionGen !== sessionGen) return;
 
-				while (ttsQueueRef.current.length > 0) {
-					if (speakRunRef.current !== runId) return;
-
-					// Greedily coalesce short back-to-back queued sentences up to MAX_COALESCED_TTS_CHARS
-					// so VieNeu synthesizes them continuously without inter-sentence TTFA gaps.
-					let sentence = ttsQueueRef.current.shift()!;
+					let sentence = this.#ttsQueue.shift()!;
 					while (
-						ttsQueueRef.current.length > 0 &&
-						sentence.length + 1 + ttsQueueRef.current[0]!.length <= MAX_COALESCED_TTS_CHARS
+						this.#ttsQueue.length > 0 &&
+						sentence.length + 1 + this.#ttsQueue[0]!.length <= MAX_COALESCED_TTS_CHARS
 					) {
-						sentence = `${sentence} ${ttsQueueRef.current.shift()!}`;
+						sentence = `${sentence} ${this.#ttsQueue.shift()!}`;
 					}
-					setCaptionImmediate(sentence);
+					this.#recordSpoken(sentence);
 
 					const controller = new AbortController();
-					ttsAbortRef.current = controller;
-					const res = await fetch(VOICE_TTS_PATH, {
+					this.#ttsAbort = controller;
+					const res = await this.#fetchFn(VOICE_TTS_PATH, {
 						method: "POST",
-						headers: { ...signedInHeaders(), "Content-Type": "application/json" },
+						headers: { ...this.#headersFn(), "Content-Type": "application/json" },
 						body: JSON.stringify({ text: sentence, voice: chosenVoice }),
 						signal: controller.signal,
 					});
-					if (speakRunRef.current !== runId) return;
+					if (this.#speakGen !== runGen || this.#sessionGen !== sessionGen) return;
 					if (!res.ok) {
 						throw new Error(`Local TTS error (${res.status})`);
 					}
+
+					const onSourceEnded = () => {
+						if (
+							this.#speakGen === runGen &&
+							!this.#ttsDraining &&
+							this.#ttsQueue.length === 0 &&
+							sharedPlayback.activeSourceCount === 0
+						) {
+							this.#finishSpeaking(runGen);
+						}
+					};
 
 					const format = res.headers.get("X-Audio-Format");
 					if (format === "pcm_s16le" && res.body !== null) {
@@ -557,50 +2136,25 @@ export function useVoiceCallEngine({
 						const minScheduleSamples = Math.floor(sr * MIN_SCHEDULE_CHUNK_SEC);
 						const initialPrebufferSamples = Math.floor(sr * INITIAL_PREBUFFER_SEC);
 						const rebufferSamples = Math.floor(sr * REBUFFER_ON_UNDERRUN_SEC);
-
-						// Dynamically check actual playout runway instead of blindly skipping pre-buffer on sentence 2+.
 						let targetSamples =
-							nextPlayTimeRef.current - audioCtx.currentTime >= INITIAL_PREBUFFER_SEC
+							sharedPlayback.nextPlayTime - ctx.currentTime >= INITIAL_PREBUFFER_SEC
 								? minScheduleSamples
 								: initialPrebufferSamples;
 
-						const scheduleSamples = (samples: Float32Array) => {
-							if (samples.length === 0 || speakRunRef.current !== runId) return;
-							const audioBuffer = audioCtx.createBuffer(1, samples.length, sr);
-							audioBuffer.copyToChannel(new Float32Array(samples), 0);
-							const source = audioCtx.createBufferSource();
-							source.buffer = audioBuffer;
-							source.connect(gainNode);
-							const startAt = Math.max(audioCtx.currentTime + 0.02, nextPlayTimeRef.current);
-							nextPlayTimeRef.current = startAt + audioBuffer.duration;
-							activeSourcesRef.current.add(source);
-							source.onended = () => {
-								activeSourcesRef.current.delete(source);
-								if (
-									speakRunRef.current === runId &&
-									!ttsDrainingRef.current &&
-									ttsQueueRef.current.length === 0 &&
-									activeSourcesRef.current.size === 0
-								) {
-									setPhase("idle");
-									scheduleHandsFreeRearm();
-								}
-							};
-							source.start(startAt);
-						};
-
 						const flushPending = () => {
-							if (pendingCount === 0) return;
+							if (pendingCount === 0 || this.#speakGen !== runGen) return;
 							const merged = mergeFloat32(pendingParts, pendingCount);
 							pendingParts.length = 0;
 							pendingCount = 0;
-							scheduleSamples(merged);
+							const audioBuffer = ctx.createBuffer(1, merged.length, sr);
+							audioBuffer.copyToChannel(new Float32Array(merged), 0);
+							sharedPlayback.scheduleBuffer(this.#owner, audioBuffer, onSourceEnded);
 						};
 
 						try {
 							while (true) {
 								const { done, value } = await reader.read();
-								if (speakRunRef.current !== runId) {
+								if (this.#speakGen !== runGen || this.#sessionGen !== sessionGen) {
 									void reader.cancel().catch(() => {});
 									return;
 								}
@@ -610,11 +2164,10 @@ export function useVoiceCallEngine({
 								pendingByte = split.pendingByte;
 								if (split.even.byteLength === 0) continue;
 
-								// If playout ran dry mid-stream, re-engage a cushion before scheduling again.
 								if (
 									targetSamples === minScheduleSamples &&
-									nextPlayTimeRef.current > 0 &&
-									audioCtx.currentTime >= nextPlayTimeRef.current - 0.015
+									sharedPlayback.nextPlayTime > 0 &&
+									ctx.currentTime >= sharedPlayback.nextPlayTime - 0.015
 								) {
 									targetSamples = rebufferSamples;
 								}
@@ -622,662 +2175,261 @@ export function useVoiceCallEngine({
 								const samples = pcm16ToFloat32(split.even);
 								pendingParts.push(samples);
 								pendingCount += samples.length;
-
 								if (pendingCount >= targetSamples) {
 									flushPending();
 									targetSamples = minScheduleSamples;
 								}
 							}
 						} finally {
-							if (speakRunRef.current === runId && pendingCount > 0) {
+							if (this.#speakGen === runGen && pendingCount > 0) {
 								flushPending();
 							}
 						}
 					} else {
 						const raw = await res.arrayBuffer();
-						if (speakRunRef.current !== runId) return;
-						const audioBuffer = await audioCtx.decodeAudioData(raw.slice(0));
-						if (speakRunRef.current !== runId) return;
-						const source = audioCtx.createBufferSource();
-						source.buffer = audioBuffer;
-						source.connect(gainNode);
-						const startAt = Math.max(audioCtx.currentTime + 0.02, nextPlayTimeRef.current);
-						nextPlayTimeRef.current = startAt + audioBuffer.duration;
-						activeSourcesRef.current.add(source);
-						source.onended = () => {
-							activeSourcesRef.current.delete(source);
-							if (
-								speakRunRef.current === runId &&
-								!ttsDrainingRef.current &&
-								ttsQueueRef.current.length === 0 &&
-								activeSourcesRef.current.size === 0
-							) {
-								setPhase("idle");
-								scheduleHandsFreeRearm();
-							}
-						};
-						source.start(startAt);
+						if (this.#speakGen !== runGen || this.#sessionGen !== sessionGen) return;
+						const audioBuffer = await ctx.decodeAudioData(raw.slice(0));
+						if (this.#speakGen !== runGen || this.#sessionGen !== sessionGen) return;
+						sharedPlayback.scheduleBuffer(this.#owner, audioBuffer, onSourceEnded);
 					}
 				}
 
-				if (speakRunRef.current !== runId) return;
-				ttsDrainingRef.current = false;
-				if (ttsQueueRef.current.length === 0 && activeSourcesRef.current.size === 0) {
-					setPhase("idle");
-					scheduleHandsFreeRearm();
+				if (this.#speakGen !== runGen || this.#sessionGen !== sessionGen) return;
+				this.#ttsDraining = false;
+				if (this.#ttsQueue.length === 0 && sharedPlayback.activeSourceCount === 0) {
+					this.#finishSpeaking(runGen);
 				}
-			} catch (error) {
-				if (speakRunRef.current !== runId) return;
-				ttsDrainingRef.current = false;
-				if ((error as { name?: string })?.name === "AbortError") return;
-				ttsQueueRef.current = [];
-				setNotice(error instanceof Error ? error.message : "Local TTS failed");
-				setPhase("idle");
+			} catch (err) {
+				if (this.#speakGen !== runGen || this.#sessionGen !== sessionGen) return;
+				this.#ttsDraining = false;
+				this.#ttsQueue = [];
+				sharedPlayback.stopSources(this.#owner);
+				this.#reportError(err instanceof Error ? err.message : "Local TTS failed");
+				this.#finishSpeaking(runGen);
 			}
 		})();
-	}, [ensureAudioContext, scheduleHandsFreeRearm, setCaptionImmediate, t]);
+	}
 
-	const enqueueSentences = useCallback(
-		(sentences: readonly string[]) => {
-			if (!prefsRef.current.autoRead || speakerMutedRef.current || sentences.length === 0) return;
-			const cleanList = sentences.flatMap((s) => chunkSpeechText(s.replace(/\s+/g, " "), MAX_COALESCED_TTS_CHARS));
-			if (cleanList.length === 0) return;
-			clearRearmTimer();
-			if (recorderRef.current !== null || recognitionRef.current !== null) {
-				abortListening();
+	#markAudioBlocked(): void {
+		this.#clearDuckTimer();
+		this.#clearBargeInDetector();
+		this.#stopSpeaking(false);
+		if (this.#bargeIn === "ducked") {
+			const activeUtterance = this.#vad.speechActive || this.#transcribing;
+			this.#bargeIn = activeUtterance ? "pending" : "none";
+			this.#overlappedSpeakerTts = activeUtterance && !this.#effectiveWornHeadset();
+			if (this.#partialTimer !== undefined) {
+				this.#stopPartialLoop();
+				if (this.#bargeIn === "pending" && !this.#transcribing) {
+					this.#startPartialLoop(PARTIAL_INTERVAL_MS);
+				}
 			}
-			ttsQueueRef.current.push(...cleanList);
-			drainTtsQueue();
-		},
-		[abortListening, clearRearmTimer, drainTtsQueue],
-	);
+		}
+		this.audioBlocked = true;
+		this.error = "Audio is blocked — tap the voice orb to enable playback.";
+		this.#recomputePhase();
+	}
 
-	const handleViewUpdate = useCallback(
-		(view: unknown) => {
-			const snap = extractLiveAssistantSnapshot(view);
-
-			if (!initializedBaselineRef.current) {
-				initializedBaselineRef.current = true;
-				baselineEntryIdRef.current = snap.maxEntryId;
+	async #checkContexts(): Promise<void> {
+		if (this.mode !== "realtime") return;
+		const gen = this.#sessionGen;
+		const contexts = [sharedPlayback.context, this.#micCtx].filter((c): c is AudioContext => c !== undefined);
+		for (const ctx of contexts) {
+			if (isAudioContextRunning(ctx)) continue;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			await Promise.race([
+				ctx.resume().catch(() => {}),
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, RESUME_WAIT_MS);
+				}),
+			]);
+			if (timer !== undefined) clearTimeout(timer);
+			if (this.#sessionGen !== gen || this.mode !== "realtime") return;
+			if (ctx !== sharedPlayback.context && ctx !== this.#micCtx) continue;
+			if (!isAudioContextRunning(ctx)) {
+				this.#markAudioBlocked();
 				return;
 			}
+		}
+		if (this.#sessionGen !== gen || this.mode !== "realtime") return;
+		if (this.audioBlocked) {
+			this.audioBlocked = false;
+			this.error = undefined;
+			this.#maybeRestartWebSpeech();
+			this.#recomputePhase();
+		}
+	}
 
-			// Collect newly committed user + assistant entries in entry.id order
-			const newEvents: (
-				| { readonly kind: "user"; readonly id: number; readonly text: string }
-				| { readonly kind: "assistant"; readonly id: number; readonly text: string; readonly stopReason: string }
-			)[] = [];
-
-			for (const u of snap.committedUsers) {
-				if (u.id > baselineEntryIdRef.current) {
-					newEvents.push({ kind: "user", id: u.id, text: u.text });
-				}
-			}
-			for (const a of snap.committed) {
-				if (a.id > baselineEntryIdRef.current) {
-					newEvents.push({ kind: "assistant", id: a.id, text: a.text, stopReason: a.stopReason });
-				}
-			}
-			newEvents.sort((a, b) => a.id - b.id);
-
-			for (const ev of newEvents) {
-				baselineEntryIdRef.current = Math.max(baselineEntryIdRef.current, ev.id);
-
-				if (ev.kind === "user") {
-					const pending = pendingVoiceUsersRef.current;
-					const matchIdx = pending.findIndex((p) => p.text === ev.text);
-					if (matchIdx >= 0) {
-						const matched = pending[matchIdx]!;
-						pending.splice(matchIdx, 1);
-						upsertTranscriptRef(
-							{ id: `user-entry-${ev.id}`, role: "user", text: ev.text, at: Date.now() },
-							matched.id,
-							true,
-						);
-					} else {
-						upsertTranscriptRef(
-							{ id: `user-entry-${ev.id}`, role: "user", text: ev.text, at: Date.now() },
-							undefined,
-							true,
-						);
-					}
-					continue;
-				}
-
-				if (ignoreLiveUntilNewTurnRef.current) {
-					ignoreLiveUntilNewTurnRef.current = false;
-					liveTurnSeqRef.current += 1;
-					activeAttemptRef.current = null;
-					spokenOffsetRef.current = 0;
-					continue;
-				}
-
-				if (ev.stopReason === "aborted" || ev.stopReason === "error") {
-					liveTurnSeqRef.current += 1;
-					activeAttemptRef.current = null;
-					spokenOffsetRef.current = 0;
-					continue;
-				}
-
-				const prevAttempt = activeAttemptRef.current;
-				const prevTurnSeq = liveTurnSeqRef.current;
-				const cleanCommitted = ev.text.trim();
-				if (cleanCommitted.length > 0) {
-					if (speakerMutedRef.current || !prefsRef.current.autoRead) {
-						captionRef.current = cleanCommitted;
-					}
-					upsertTranscriptRef(
-						{ id: `entry-${ev.id}`, role: "assistant", text: cleanCommitted, at: Date.now() },
-						prevAttempt !== null ? `live-${prevTurnSeq}-${prevAttempt}` : undefined,
-						true,
-					);
-				}
-
-				const startOffset = prevAttempt !== null ? spokenOffsetRef.current : 0;
-				const { sentences } = extractReadySentences(ev.text, startOffset, true);
-				liveTurnSeqRef.current += 1;
-				activeAttemptRef.current = null;
-				spokenOffsetRef.current = 0;
-				if (sentences.length > 0) {
-					enqueueSentences(sentences);
-				}
-			}
-
-			if (snap.maxEntryId > baselineEntryIdRef.current) {
-				baselineEntryIdRef.current = snap.maxEntryId;
-			}
-
-			if (snap.live !== undefined && !ignoreLiveUntilNewTurnRef.current) {
-				if (activeAttemptRef.current !== snap.live.attempt) {
-					activeAttemptRef.current = snap.live.attempt;
-					spokenOffsetRef.current = 0;
-				}
-				const liveTrimmed = snap.live.text.trim();
-				if (liveTrimmed.length > 0) {
-					if (speakerMutedRef.current || !prefsRef.current.autoRead) {
-						captionRef.current = liveTrimmed;
-					}
-					upsertTranscriptRef(
-						{
-							id: `live-${liveTurnSeqRef.current}-${snap.live.attempt}`,
-							role: "assistant",
-							text: liveTrimmed,
-							at: Date.now(),
-						},
-						undefined,
-						snap.live.closed,
-					);
-				}
-				const { sentences, nextOffset } = extractReadySentences(
-					snap.live.text,
-					spokenOffsetRef.current,
-					snap.live.closed,
-				);
-				if (nextOffset > spokenOffsetRef.current) {
-					spokenOffsetRef.current = nextOffset;
-				}
-				if (sentences.length > 0) {
-					enqueueSentences(sentences);
-				}
-			}
-		},
-		[enqueueSentences, upsertTranscriptRef],
-	);
-
-	// Subscribe to live conversation view updates via dedicated watchAction
-	useEffect(() => {
-		const viewWatchable = read?.view as { watch(ctx: unknown): Promise<ViewWatchHandle> } | undefined;
-		if (viewWatchable === undefined) return;
-		let alive = true;
-		let handle: ViewWatchHandle | undefined;
-
-		void watchAction.overlap((ctx) => viewWatchable.watch(ctx)).then((res) => {
-			if (!alive || res.kind !== "done") {
-				if (res.kind === "done") void res.value.stop();
-				return;
-			}
-			handle = res.value;
-			handleViewUpdate(handle.value);
-			handle.start(async (call) => {
-				if (!alive || call.kind !== "value") return;
-				handleViewUpdate(call.value);
-			});
-		});
-
-		return () => {
-			alive = false;
-			if (handle !== undefined) void handle.stop();
+	async #acquireWakeLock(): Promise<void> {
+		if (typeof navigator === "undefined" || this.mode !== "realtime") return;
+		if (this.#wakeLock !== undefined && this.#wakeLock.released !== true) return;
+		const nav = navigator as unknown as {
+			readonly wakeLock?: { request(type: "screen"): Promise<{ release(): Promise<void>; readonly released?: boolean }> };
 		};
-	}, [handleViewUpdate, read, watchAction.overlap]);
-
-	// Cleanup on unmount
-	useEffect(() => {
-		return () => {
-			if (liveUiFlushTimerRef.current !== null) {
-				clearTimeout(liveUiFlushTimerRef.current);
-				liveUiFlushTimerRef.current = null;
-				onLiveSummaryRef.current?.({
-					startedAt: startedAtRef.current,
-					durationSec: Math.max(0, Math.floor((Date.now() - startedAtRef.current) / 1000)),
-					entries: transcriptRef.current,
-				});
-			}
-			clearRearmTimer();
-			abortListening();
-			stopSpeaking();
-			if (audioCtxRef.current !== null) {
-				void audioCtxRef.current.close().catch(() => {});
-				audioCtxRef.current = null;
-				gainNodeRef.current = null;
-			}
-		};
-	}, [abortListening, clearRearmTimer, stopSpeaking]);
-
-	const submitText = useCallback(
-		async (text: string) => {
-			const trimmed = text.trim();
-			if (trimmed.length === 0 || send === undefined) return;
-			ensureAudioContext();
-			abortListening();
-			stopSpeaking();
-			ignoreLiveUntilNewTurnRef.current = false;
-			setNotice(undefined);
-			setCaptionImmediate(trimmed);
-
-			// Push optimistic pending user entry BEFORE awaiting send.submit so if view.watch
-			// delivers the committed user entry before the RPC resolves, dedup matches cleanly.
-			seqRef.current += 1;
-			const pendingId = `pending-user-${Date.now()}-${seqRef.current}`;
-			pendingVoiceUsersRef.current.push({ id: pendingId, text: trimmed });
-			upsertTranscriptRef({ id: pendingId, role: "user", text: trimmed, at: Date.now() }, undefined, true);
-
-			const res = await sendAction.run((ctx) =>
-				send.submit({ parts: [trimmed], whenBusy: "followUp", requestId: uuidv7() }, ctx),
-			);
-			if (res.kind !== "done") {
-				const pIdx = pendingVoiceUsersRef.current.findIndex((p) => p.id === pendingId);
-				if (pIdx >= 0) pendingVoiceUsersRef.current.splice(pIdx, 1);
-				if (transcriptRef.current.some((e) => e.id === pendingId)) {
-					transcriptRef.current = transcriptRef.current.filter((e) => e.id !== pendingId);
-					flushLiveUi();
-				}
-			}
-		},
-		[abortListening, ensureAudioContext, flushLiveUi, send, sendAction, setCaptionImmediate, stopSpeaking, upsertTranscriptRef],
-	);
-
-	const finishLocalRecording = useCallback(
-		async (overrideChunks?: readonly Float32Array[]) => {
-			const rec = releaseRecorder();
-			if (rec === null) return;
-			const chunks = overrideChunks ?? rec.chunks;
-			setPhase("idle");
-			if (chunks.length === 0) {
-				if (prefsRef.current.handsFree && !micMutedRef.current) scheduleHandsFreeRearm();
-				return;
-			}
-
-			const langCode = prefsRef.current.lang.slice(0, 2).toLowerCase();
-			if (sttAbortRef.current !== null) sttAbortRef.current.abort();
-			const controller = new AbortController();
-			sttAbortRef.current = controller;
-			setTranscribing(true);
-			setNotice(undefined);
-
-			try {
-				const wav = await resampleChunksTo16kWav(chunks, rec.sampleRate);
-				if (controller.signal.aborted) return;
-				const res = await fetch(`${VOICE_STT_PATH}?lang=${encodeURIComponent(langCode)}`, {
-					method: "POST",
-					headers: { ...signedInHeaders(), "Content-Type": "audio/wav" },
-					body: wav.slice(),
-					signal: controller.signal,
-				});
-				if (controller.signal.aborted) return;
-				if (!res.ok) {
-					setNotice(`Local STT failed (${res.status})`);
-					return;
-				}
-				const data = (await res.json()) as { readonly text?: unknown };
-				if (controller.signal.aborted) return;
-				const spoken = typeof data.text === "string" ? data.text.trim() : "";
-				if (spoken.length === 0 || isWhisperHallucination(spoken)) {
-					if (prefsRef.current.handsFree && !micMutedRef.current) scheduleHandsFreeRearm();
-					return;
-				}
-				setCaptionImmediate(spoken);
-				void submitText(spoken);
-			} catch (error) {
-				if (controller.signal.aborted || (error as { name?: string })?.name === "AbortError") return;
-				setNotice(error instanceof Error ? error.message : "Local STT failed");
-			} finally {
-				if (sttAbortRef.current === controller) {
-					sttAbortRef.current = null;
-					setTranscribing(false);
-				}
-			}
-		},
-		[releaseRecorder, scheduleHandsFreeRearm, setCaptionImmediate, submitText],
-	);
-
-	const startListening = useCallback(() => {
-		abortListening();
-		clearRearmTimer();
-		stopSpeaking();
-		micMutedRef.current = false;
-		setMicMuted(false);
-		const audioCtx = ensureAudioContext();
-		setNotice(undefined);
-
-		if (statusRef.current?.stt.available === true && typeof navigator.mediaDevices?.getUserMedia === "function") {
-			const runId = ++recordRunRef.current;
-			setPhase("listening");
-
-			const chosenMic = prefsRef.current.micDeviceId.trim();
-			// Disable WebRTC NS/AGC to avoid double-denoising against macOS Voice Isolation
-			// and pumping the adaptive client VAD floor; server runs high-pass + RMS norm + Silero VAD.
-			const audioConstraints: MediaTrackConstraints = {
-				channelCount: 1,
-				echoCancellation: true,
-				noiseSuppression: false,
-				autoGainControl: false,
-				...(chosenMic.length > 0 ? { deviceId: { ideal: chosenMic } } : {}),
-			};
-
-			void navigator.mediaDevices
-				.getUserMedia({ audio: audioConstraints })
-				.then((stream) => {
-					if (recordRunRef.current !== runId) {
-						for (const track of stream.getTracks()) track.stop();
-						return;
-					}
-					onPermRef.current?.();
-					const track = stream.getAudioTracks()[0];
-					const trackSr = track?.getSettings?.().sampleRate;
-					const trackLabel = track?.label ?? "";
-					if ((typeof trackSr === "number" && trackSr > 0 && trackSr <= 12_000) || /hands[- ]?free|airpods/i.test(trackLabel)) {
-						setNotice(t("voiceLowQualityMicHint"));
-					}
-					const ctx = audioCtx ?? new AudioContext();
-					audioCtxRef.current = ctx;
-					if (ctx.state === "suspended") void ctx.resume().catch(() => {});
-
-					let source: MediaStreamAudioSourceNode;
-					let processor: ScriptProcessorNode;
-					try {
-						source = ctx.createMediaStreamSource(stream);
-						processor = ctx.createScriptProcessor(CAPTURE_BUFFER_SIZE, 1, 1);
-					} catch {
-						for (const track of stream.getTracks()) track.stop();
-						if (recordRunRef.current === runId) {
-							setPhase("idle");
-							setNotice("Audio capture initialization failed.");
-						}
-						return;
-					}
-
-					const chunks: Float32Array[] = [];
-					const sampleRate = ctx.sampleRate;
-					const frameMs = (CAPTURE_BUFFER_SIZE / sampleRate) * 1000;
-					const preRollFrames = Math.max(2, Math.ceil(VAD_PREROLL_MS / frameMs));
-					const preRoll: Float32Array[] = [];
-					let floor = VAD_MIN_LEVEL;
-					let speechActive = false;
-					let onsetMs = 0;
-					let voicedMs = 0;
-					let silenceMs = 0;
-
-					processor.onaudioprocess = (event) => {
-						if (recordRunRef.current !== runId) return;
-						const input = new Float32Array(event.inputBuffer.getChannelData(0));
-
-						let sumSq = 0;
-						for (let i = 0; i < input.length; i++) sumSq += input[i]! * input[i]!;
-						const rms = Math.sqrt(sumSq / input.length);
-
-						const now = performance.now();
-						if (now - lastLevelUpdateRef.current >= 90) {
-							lastLevelUpdateRef.current = now;
-							const lvl: "0" | "1" | "2" | "3" =
-								rms > 0.05 ? "3" : rms > 0.02 ? "2" : rms > 0.008 ? "1" : "0";
-							pushMicLevelDom(lvl);
-						}
-
-						if (!prefsRef.current.handsFree) {
-							chunks.push(input);
-							return;
-						}
-
-						const threshold = Math.min(VAD_MAX_LEVEL, Math.max(VAD_MIN_LEVEL, floor * VAD_MARGIN));
-						const isLoud = rms >= threshold;
-
-						if (!speechActive) {
-							floor = floor * 0.92 + rms * 0.08;
-							preRoll.push(input);
-							if (preRoll.length > preRollFrames) preRoll.shift();
-							if (isLoud) {
-								onsetMs += frameMs;
-								if (onsetMs >= VAD_ONSET_MS) {
-									speechActive = true;
-									voicedMs = onsetMs;
-									silenceMs = 0;
-									chunks.push(...preRoll);
-									preRoll.length = 0;
-								}
-							} else {
-								onsetMs = 0;
-							}
-							return;
-						}
-
-						chunks.push(input);
-						if (isLoud) {
-							voicedMs += frameMs;
-							silenceMs = 0;
-						} else {
-							silenceMs += frameMs;
-							if (silenceMs >= VAD_SILENCE_MS) {
-								if (voicedMs >= VAD_MIN_VOICED_MS) {
-									void finishLocalRecording(chunks);
-								} else {
-									chunks.length = 0;
-									speechActive = false;
-									onsetMs = 0;
-									voicedMs = 0;
-									silenceMs = 0;
-								}
-							}
-						}
-					};
-
-					source.connect(processor);
-					processor.connect(ctx.destination);
-					const timer = setTimeout(() => {
-						void finishLocalRecording();
-					}, MAX_RECORD_SECONDS * 1000);
-					recorderRef.current = { stream, source, processor, chunks, sampleRate, timer };
-				})
-				.catch(() => {
-					if (recordRunRef.current !== runId) return;
-					setPhase("idle");
-					setNotice("Microphone permission denied.");
-				});
+		const lock = await nav.wakeLock?.request("screen").catch(() => undefined);
+		if (this.mode !== "realtime") {
+			void lock?.release().catch(() => {});
 			return;
 		}
+		this.#wakeLock = lock;
+	}
 
-		// Fallback path: browser Web Speech API
-		if (SpeechCtor === undefined) {
-			setNotice(t("voiceUnsupported"));
-			return;
+	#releaseWakeLock(): void {
+		const lock = this.#wakeLock;
+		this.#wakeLock = undefined;
+		void lock?.release().catch(() => {});
+	}
+
+	#attachGlobalListeners(): void {
+		if (this.#listenersAttached) return;
+		this.#listenersAttached = true;
+		if (typeof document !== "undefined") {
+			document.addEventListener("visibilitychange", this.#onVisibility);
 		}
-		let rec: SpeechRecognitionLike;
-		try {
-			rec = new SpeechCtor();
-		} catch {
-			setNotice(t("voiceUnsupported"));
-			return;
+		if (typeof navigator !== "undefined" && typeof navigator.mediaDevices?.addEventListener === "function") {
+			navigator.mediaDevices.addEventListener("devicechange", this.#onDevices);
 		}
+	}
 
-		rec.lang = prefsRef.current.lang;
-		rec.continuous = false;
-		rec.interimResults = true;
-		let finalCaptured = "";
-
-		rec.onresult = (event) => {
-			let interimText = "";
-			let finalText = "";
-			for (let i = 0; i < event.results.length; i++) {
-				const row = event.results[i];
-				const piece = row?.[0]?.transcript ?? "";
-				if (row?.isFinal) finalText += piece;
-				else interimText += piece;
-			}
-			finalCaptured = finalText.trim();
-			if (finalCaptured.length > 0) {
-				setCaptionImmediate(finalCaptured);
-			} else if (interimText.trim().length > 0) {
-				setCaptionImmediate(interimText.trim());
-			}
-		};
-
-		rec.onerror = (event) => {
-			const code = event.error ?? "";
-			if (code === "network") setNotice(t("voiceNetworkFallback"));
-			else if (code === "not-allowed" || code === "service-not-allowed") {
-				setNotice(t("voiceMacAppSpeechNote"));
-			}
-			abortListening();
-		};
-
-		rec.onend = () => {
-			if (recognitionRef.current !== rec) return;
-			recognitionRef.current = null;
-			setPhase((curr) => (curr === "listening" ? "idle" : curr));
-			if (finalCaptured.length > 0 && !isWhisperHallucination(finalCaptured)) {
-				void submitText(finalCaptured);
-			}
-		};
-
-		recognitionRef.current = rec;
-		setPhase("listening");
-		try {
-			rec.start();
-		} catch {
-			abortListening();
-			setNotice(t("voiceUnsupported"));
+	#detachGlobalListeners(): void {
+		if (!this.#listenersAttached) return;
+		this.#listenersAttached = false;
+		if (typeof document !== "undefined") {
+			document.removeEventListener("visibilitychange", this.#onVisibility);
 		}
-	}, [
-		SpeechCtor,
-		abortListening,
-		clearRearmTimer,
-		ensureAudioContext,
-		finishLocalRecording,
-		pushMicLevelDom,
-		setCaptionImmediate,
-		stopSpeaking,
-		submitText,
-		t,
-	]);
-
-	startListeningRef.current = startListening;
-
-	const handlePrimaryAction = useCallback(() => {
-		ensureAudioContext();
-		if (phaseRef.current === "listening") {
-			if (recorderRef.current !== null) {
-				void finishLocalRecording();
-			} else if (recognitionRef.current !== null) {
-				try {
-					recognitionRef.current.stop();
-				} catch {
-					abortListening();
-				}
-			} else {
-				abortListening();
-			}
-			return;
+		if (typeof navigator !== "undefined" && typeof navigator.mediaDevices?.removeEventListener === "function") {
+			navigator.mediaDevices.removeEventListener("devicechange", this.#onDevices);
 		}
-		if (phaseRef.current === "speaking" || botWorkingRef.current) {
-			stopSpeaking();
-			if (botWorkingRef.current) {
-				ignoreLiveUntilNewTurnRef.current = true;
-				if (stopAgent !== undefined) {
-					void sendAction.run((ctx) => stopAgent.abort(ctx));
-				}
-			}
-			if (canDictate && !micMutedRef.current) startListening();
-			return;
-		}
-		if (canDictate) startListening();
-	}, [abortListening, canDictate, ensureAudioContext, finishLocalRecording, sendAction, startListening, stopAgent, stopSpeaking]);
+	}
 
-	const toggleMicMute = useCallback(() => {
-		ensureAudioContext();
-		if (!micMutedRef.current) {
-			micMutedRef.current = true;
-			setMicMuted(true);
-			abortListening();
+	#fail(message: string): void {
+		this.stop();
+		this.error = message;
+		this.phase = "error";
+		this.#scheduleErrorClear(message);
+		this.#onChange();
+	}
+
+	#reportError(message: string): void {
+		this.error = message;
+		this.#scheduleErrorClear(message);
+		this.#recomputePhase();
+	}
+
+	#scheduleErrorClear(message: string): void {
+		if (this.#errorTimer !== undefined) clearTimeout(this.#errorTimer);
+		this.#errorTimer = setTimeout(() => {
+			if (this.error !== message || this.audioBlocked) return;
+			this.error = undefined;
+			if (this.phase === "error") this.phase = "off";
+			this.#onChange();
+		}, ERROR_DISPLAY_MS);
+	}
+
+	#recomputePhase(): void {
+		if (this.mode === "off") {
+			this.phase = this.error !== undefined ? "error" : "off";
+		} else if (this.mode === "dictate") {
+			this.phase = this.#transcribing
+				? "transcribing"
+				: this.#vad.speechActive || this.caption.length > 0
+					? "hearing"
+					: "listening";
+		} else if (this.#transcribing) {
+			this.phase = "transcribing";
+		} else if (this.#bargeIn === "ducked") {
+			this.phase = "hearing";
+		} else if (this.#speaking) {
+			this.phase = "speaking";
+		} else if (this.#vad.speechActive || (this.#recognition !== undefined && this.caption.length > 0)) {
+			this.phase = "hearing";
+		} else if (this.#botWorking) {
+			this.phase = "working";
+		} else if (this.#botBusy) {
+			this.phase = "thinking";
 		} else {
-			micMutedRef.current = false;
-			setMicMuted(false);
-			if (prefsRef.current.handsFree && phaseRef.current === "idle" && !botWorkingRef.current && canDictate) {
-				startListening();
-			}
+			this.phase = "listening";
 		}
-	}, [abortListening, canDictate, ensureAudioContext, startListening]);
+		this.#onChange();
+	}
+}
 
-	const toggleSpeakerMute = useCallback(() => {
-		ensureAudioContext();
-		if (!speakerMutedRef.current) {
-			speakerMutedRef.current = true;
-			setSpeakerMuted(true);
-			stopSpeaking();
-		} else {
-			speakerMutedRef.current = false;
-			setSpeakerMuted(false);
-		}
-	}, [ensureAudioContext, stopSpeaking]);
+/**
+ * Page-level registry of active composer voice engines keyed by `session#conversation`
+ * (or `__draft__` on new-session screens) so `controls` and `below` slots share state cleanly
+ * and at most one microphone runs anywhere on the page.
+ */
+class VoiceEngineRegistry {
+	readonly #all = new Map<string, Set<ComposerVoiceEngine>>();
+	readonly #listeners = new Set<() => void>();
+	#version = 0;
 
-	const getSnapshot = useCallback(
-		(): CallSummary => ({
-			startedAt: startedAtRef.current,
-			durationSec: currentDurationSec(),
-			entries: transcriptRef.current,
-		}),
-		[],
-	);
+	get version(): number {
+		return this.#version;
+	}
 
-	const endCall = useCallback((): CallSummary => {
-		flushLiveUi();
-		abortListening();
-		stopSpeaking();
-		return getSnapshot();
-	}, [abortListening, flushLiveUi, getSnapshot, stopSpeaking]);
-
-	const effectivePhase: VoicePhase =
-		phase === "listening" || phase === "speaking" ? phase : botWorking || transcribing ? "thinking" : "idle";
-
-	return {
-		phase,
-		effectivePhase,
-		caption,
-		notice,
-		error: sendAction.error,
-		canDictate,
-		micMuted,
-		speakerMuted,
-		startedAt: startedAtRef.current,
-		transcript,
-		botWorking,
-		transcribing,
-		registerLevelTarget,
-		handlePrimaryAction,
-		toggleMicMute,
-		toggleSpeakerMute,
-		getSnapshot,
-		endCall,
-		startListening,
-		stopSpeaking,
-		ensureAudioContext,
+	subscribe = (listener: () => void): (() => void) => {
+		this.#listeners.add(listener);
+		return () => {
+			this.#listeners.delete(listener);
+		};
 	};
+
+	notify(): void {
+		this.#version += 1;
+		for (const listener of this.#listeners) listener();
+	}
+
+	register(key: string, engine: ComposerVoiceEngine): () => void {
+		const set = this.#all.get(key) ?? new Set<ComposerVoiceEngine>();
+		set.add(engine);
+		this.#all.set(key, set);
+		this.notify();
+		return () => {
+			engine.stop();
+			set.delete(engine);
+			if (set.size === 0) this.#all.delete(key);
+			this.notify();
+		};
+	}
+
+	/**
+	 * Resolves the active engine for `key` across split panes: prefers any running, dictating,
+	 * blocked, or errored engine, falling back to the most recently mounted engine.
+	 */
+	get(key: string): ComposerVoiceEngine | undefined {
+		const set = this.#all.get(key);
+		if (set === undefined || set.size === 0) return undefined;
+		let latest: ComposerVoiceEngine | undefined;
+		for (const engine of set) {
+			if (engine.mode !== "off" || engine.audioBlocked || engine.error !== undefined) {
+				return engine;
+			}
+			latest = engine;
+		}
+		return latest;
+	}
+
+	stopAllExcept(except: ComposerVoiceEngine): void {
+		for (const set of this.#all.values()) {
+			for (const engine of set) {
+				if (engine !== except && engine.mode !== "off") {
+					engine.stop();
+				}
+			}
+		}
+	}
+}
+
+export const voiceEngineRegistry = new VoiceEngineRegistry();
+
+export function composerVoiceKey(session: string | undefined, conversation: string | undefined): string {
+	return session !== undefined && conversation !== undefined ? `${session}#${conversation}` : "__composer_draft__";
+}
+
+/** Helper used by `ComposerVoiceControl` to run a Chord action and unwrap `failed` into throws. */
+export async function callVoiceAction<T>(run: Action["overlap"], call: (ctx: Context) => Promise<T>): Promise<T> {
+	const result = await run(call);
+	if (result.kind === "failed") throw new Error(result.error);
+	return result.value;
 }

@@ -51,8 +51,6 @@ type ModalState =
 
 const NO_READ = [] as const;
 
-type RightPane = "none" | "panel" | "transcript";
-
 export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 	const { t } = useMessages(messages);
 	const links = useLinks();
@@ -62,18 +60,16 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 	const data = useBotsData();
 
 	const [collapsed, setCollapsed] = useState(false);
-	const [desktopRightPane, setDesktopRightPane] = useState<RightPane>("none");
-	const [voiceSession, setVoiceSession] = useState<SessionId | undefined>(undefined);
+	const [desktopPanelOpen, setDesktopPanelOpen] = useState(false);
 	const [modal, setModal] = useState<ModalState>({ kind: "none" });
 	const mainRef = useRef<HTMLElement>(null);
 
 	const drawerOpen = narrow && sheet.isOpen("rail");
-	const panelOpen = narrow ? sheet.isOpen("panel") : desktopRightPane === "panel";
-	const transcriptOpen = narrow ? sheet.isOpen("transcript") : desktopRightPane === "transcript";
+	const panelOpen = narrow ? sheet.isOpen("panel") : desktopPanelOpen;
 
 	// Close narrow sheets if viewport widens past phone width so no invisible sheet eats Back.
 	useEffect(() => {
-		if (!narrow && (sheet.isOpen("rail") || sheet.isOpen("panel") || sheet.isOpen("transcript"))) sheet.close();
+		if (!narrow && (sheet.isOpen("rail") || sheet.isOpen("panel"))) sheet.close();
 	}, [narrow, sheet]);
 
 	// Blur focused composer inside main area when opening mobile drawer to avoid floating iOS Safari caret.
@@ -95,25 +91,22 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 		routeValue: route.value,
 	});
 	const activeBot = activeSession !== undefined ? data.botsBySession.get(activeSession) : undefined;
-	const voiceOpen = activeSession !== undefined && voiceSession === activeSession;
 
 	const openSession = (session: SessionId, withPanel = false) => {
-		if (session === activeSession && (sheet.isOpen("rail") || sheet.isOpen("panel") || sheet.isOpen("transcript"))) {
+		if (session === activeSession && (sheet.isOpen("rail") || sheet.isOpen("panel"))) {
 			sheet.close();
 		}
-		if (session !== activeSession) setVoiceSession(undefined);
 		links.open({ kind: "workspace", workspace: session });
 		if (narrow) {
 			if (withPanel) sheet.open("panel");
 		} else {
-			setDesktopRightPane(withPanel ? "panel" : "none");
+			setDesktopPanelOpen(withPanel);
 		}
 	};
 
 	const openRoute = (next: BotsRouteValue) => {
-		if (sheet.isOpen("rail") || sheet.isOpen("panel") || sheet.isOpen("transcript")) sheet.close();
-		setDesktopRightPane("none");
-		setVoiceSession(undefined);
+		if (sheet.isOpen("rail") || sheet.isOpen("panel")) sheet.close();
+		setDesktopPanelOpen(false);
 		if (shouldNavigateHomeForRoute(focus, path)) {
 			navigate(homePath(botsRoute.format(next), BotsApp));
 			return;
@@ -126,29 +119,8 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 			if (sheet.isOpen("panel")) sheet.close();
 			else sheet.open("panel");
 		} else {
-			setDesktopRightPane((curr) => (curr === "panel" ? "none" : "panel"));
+			setDesktopPanelOpen((curr) => !curr);
 		}
-	};
-
-	const openTranscript = () => {
-		if (narrow) {
-			sheet.open("transcript");
-		} else {
-			setDesktopRightPane("transcript");
-		}
-	};
-
-	const closeTranscript = () => {
-		if (narrow) {
-			if (sheet.isOpen("transcript")) sheet.close();
-		} else {
-			setDesktopRightPane((curr) => (curr === "transcript" ? "none" : curr));
-		}
-	};
-
-	const toggleVoice = () => {
-		if (activeSession === undefined) return;
-		setVoiceSession((curr) => (curr === activeSession ? undefined : activeSession));
 	};
 
 	const handleTogglePin = async (bot: BotItem) => {
@@ -223,19 +195,14 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 					key={screen.session}
 					narrow={narrow}
 					onArchive={handleArchive}
-					onCloseTranscript={closeTranscript}
 					onDelete={handleDelete}
 					onDuplicate={handleDuplicate}
 					onOpenSettings={() => route.go(SETTINGS)}
-					onOpenTranscript={openTranscript}
 					onPromote={() => setModal({ kind: "promote", session: screen.session, name: activeSessionName })}
 					onTogglePanel={togglePanel}
-					onToggleVoice={toggleVoice}
 					panelOpen={panelOpen}
 					session={screen.session}
 					sessionName={activeSessionName}
-					transcriptOpen={transcriptOpen}
-					voiceOpen={voiceOpen}
 				/>
 			);
 			break;
