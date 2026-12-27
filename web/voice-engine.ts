@@ -2,6 +2,7 @@ import { type Context, uuidv7, type Watchable, withAbortSignal } from "@earendil
 import type { Action } from "@earendil-works/pi-roam/v1/web";
 import { VOICE_STT_PATH, VOICE_TTS_PATH } from "../contract.ts";
 import {
+	type ActiveToolSlot,
 	AdaptiveVad,
 	type AudioDeviceLike,
 	BARGE_IN_DUCK_CONFIRM_TIMEOUT_MS,
@@ -14,6 +15,7 @@ import {
 	BARGE_IN_PRE_ROLL_MS_SPEAKER,
 	bargeInRmsThreshold,
 	chunkSpeechText,
+	classifyToolActivity,
 	ECHO_GUARD_MS,
 	ECHO_TAIL_MS,
 	echoCancellationFor,
@@ -30,13 +32,19 @@ import {
 	microphoneErrorMessage,
 	PlaybackEnvelopeRef,
 	pcm16ToFloat32,
+	resolveSpeechLang,
+	resolveSttLang,
 	splitEvenPcmBytes,
+	type ToolActivityCategory,
+	type ToolActivitySummary,
 	tailChunks,
+	toolProgressPhrase,
 	VAD_DICTATE_SILENCE_MS,
 	VAD_MIN_VOICED_MS,
 	VAD_SILENCE_MS,
 	type VoiceLang,
 } from "../voice-helpers.ts";
+import { playVoiceEarcon, type VoiceEarconKind } from "./voice-earcons.ts";
 import { clampVolume, signedInHeaders, type VoicePreferences, type VoiceStatus } from "./voice-prefs.ts";
 
 export type ComposerVoiceMode = "off" | "dictate" | "realtime";
@@ -76,6 +84,9 @@ export type ComposerVoiceEngineDeps = {
 	readonly isWornHeadset?: () => boolean;
 	/** Optional override for duck-confirm timeout (defaults to 2.5s). */
 	readonly duckConfirmTimeoutMs?: number;
+	/** Optional overrides for tool progress narrator cadence in tests. */
+	readonly toolGraceMs?: number;
+	readonly toolCheckInMs?: number;
 };
 
 type SpeechRecognitionResultLike = {
@@ -111,7 +122,7 @@ const PARTIAL_MIN_AUDIO_SEC = 0.4;
 const PARTIAL_WINDOW_SEC = 10;
 const PARTIAL_TIMEOUT_MS = 8_000;
 const FINAL_TIMEOUT_MS = 45_000;
-const INITIAL_PREBUFFER_SEC = 0.25;
+const INITIAL_PREBUFFER_SEC = 0.16;
 const REBUFFER_ON_UNDERRUN_SEC = 0.3;
 const MIN_SCHEDULE_CHUNK_SEC = 0.08;
 const MAX_COALESCED_TTS_CHARS = 140;
@@ -119,6 +130,10 @@ const WATCHDOG_SLACK_MS = 2_000;
 const SPOKEN_HISTORY_LIMIT = 30;
 const RESUME_WAIT_MS = 1_500;
 const ERROR_DISPLAY_MS = 8_000;
+const TOOL_FILLER_GRACE_MS = 1_600;
+const TOOL_FILLER_CHECKIN_MS = 12_500;
+const TOOL_FILLER_SPEECH_COOLDOWN_MS = 5_000;
+const MAX_TOOL_FILLERS_PER_RUN = 3;
 
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | undefined {
 	if (typeof window === "undefined") return undefined;
@@ -136,10 +151,11 @@ export function isCoarsePointerDevice(): boolean {
 
 export function pickBrowserVoice(lang: VoiceLang): SpeechSynthesisVoice | undefined {
 	if (typeof window === "undefined" || !("speechSynthesis" in window)) return undefined;
+	const bcp = resolveSpeechLang(lang);
 	const list = window.speechSynthesis.getVoices();
-	const prefix = lang.slice(0, 2).toLowerCase();
+	const prefix = bcp.slice(0, 2).toLowerCase();
 	return (
-		list.find((v) => v.lang.toLowerCase() === lang.toLowerCase()) ??
+		list.find((v) => v.lang.toLowerCase() === bcp.toLowerCase()) ??
 		list.find((v) => v.lang.toLowerCase().startsWith(prefix))
 	);
 }
@@ -415,11 +431,7 @@ class SharedVoicePlayback {
 		this.#ampFrame = requestAnimationFrame(tick);
 	}
 
-	scheduleBuffer(
-		owner: symbol,
-		audioBuffer: AudioBuffer,
-		onEnded: () => void,
-	): boolean {
+	scheduleBuffer(owner: symbol, audioBuffer: AudioBuffer, onEnded: () => void): boolean {
 		const ctx = this.#ctx;
 		const input = this.#inputNode;
 		if (this.#owner !== owner || ctx === undefined || input === undefined) return false;
@@ -517,6 +529,7 @@ export class ComposerVoiceEngine {
 	muted = false;
 	level = 0;
 	caption = "";
+	spokenCaption = "";
 	error: string | undefined = undefined;
 	audioBlocked = false;
 
@@ -533,11 +546,21 @@ export class ComposerVoiceEngine {
 	readonly #finalTimeoutMs: number;
 	readonly #isWornHeadsetOverride: (() => boolean) | undefined;
 	readonly #duckConfirmTimeoutMs: number;
+	readonly #toolGraceMs: number;
+	readonly #toolCheckInMs: number;
 
 	#sessionGen = 0;
 	#captureGen = 0;
 	#captureKind: "none" | "local" | "webspeech" = "none";
 	#turnGen = 0;
+	#activeTools: readonly ActiveToolSlot[] = [];
+	#currentRunKey: string | undefined;
+	#currentRunFirst: number | undefined;
+	#runEpoch = 0;
+	#lastRealSpeechAt = 0;
+	#fillerCountOnRun = 0;
+	#speakingFiller = false;
+	#toolFillerTimer: ReturnType<typeof setTimeout> | undefined;
 	#bargeIn: "none" | "ducked" | "pending" | "confirmed" = "none";
 	#overlappedSpeakerTts = false;
 	#isWornHeadset = false;
@@ -624,6 +647,8 @@ export class ComposerVoiceEngine {
 		this.#finalTimeoutMs = deps?.finalTimeoutMs ?? FINAL_TIMEOUT_MS;
 		this.#isWornHeadsetOverride = deps?.isWornHeadset;
 		this.#duckConfirmTimeoutMs = deps?.duckConfirmTimeoutMs ?? BARGE_IN_DUCK_CONFIRM_TIMEOUT_MS;
+		this.#toolGraceMs = deps?.toolGraceMs ?? TOOL_FILLER_GRACE_MS;
+		this.#toolCheckInMs = deps?.toolCheckInMs ?? TOOL_FILLER_CHECKIN_MS;
 	}
 
 	get ducked(): boolean {
@@ -640,6 +665,14 @@ export class ComposerVoiceEngine {
 
 	get reading(): boolean {
 		return this.mode === "realtime" && (this.#speaking || this.#ttsDraining || this.#ttsQueue.length > 0);
+	}
+
+	toolActivityFor(lang: VoiceLang = this.#getPrefs().lang): ToolActivitySummary | undefined {
+		return classifyToolActivity(this.#activeTools, lang);
+	}
+
+	get speakingFiller(): boolean {
+		return this.#speakingFiller;
 	}
 
 	/** Synchronizes live volume slider updates to the shared playback chain. */
@@ -698,7 +731,7 @@ export class ComposerVoiceEngine {
 		this.#startDictate(sink);
 	}
 
-	/** Toggles continuous Realtime Voice mode; while speaking, tap interrupts speech only. */
+	/** Symmetric start/stop toggle for continuous Realtime Voice mode (with audioBlocked unblock guard). */
 	toggleRealtime(): void {
 		if (this.mode === "dictate") {
 			// Discard un-finalized dictate audio cleanly without mutating composer draft.
@@ -709,11 +742,7 @@ export class ComposerVoiceEngine {
 				return;
 			}
 			// Guard against the same tap triggering unblock() via pointerdown right before click.
-			if (this.#now() - this.#lastUnblockAt < 250) {
-				return;
-			}
-			if (this.reading) {
-				this.interrupt();
+			if (this.#lastUnblockAt > 0 && this.#now() - this.#lastUnblockAt < 250) {
 				return;
 			}
 			this.stop();
@@ -753,6 +782,8 @@ export class ComposerVoiceEngine {
 	/** Stops reading the current answer; Realtime Voice stays on and listens after echo guard. */
 	interrupt(): void {
 		if (this.mode !== "realtime") return;
+		const wasFiller = this.#speakingFiller;
+		const wasSpeaking = this.#speaking;
 		this.#clearDuckTimer();
 		this.#clearBargeInDetector();
 		this.#bargeIn = "none";
@@ -763,10 +794,11 @@ export class ComposerVoiceEngine {
 			this.caption = "";
 		}
 		this.#stopSpeaking(true);
-		if (this.#currentLiveKey !== undefined) {
+		if (!wasFiller && this.#currentLiveKey !== undefined) {
 			this.#skippedLiveKeys.add(this.#currentLiveKey);
 			this.#skippedCommitKey = this.#currentLiveKey;
 		}
+		if (wasSpeaking) this.#playEarcon("bargeIn");
 		this.#recomputePhase();
 		this.#maybeRestartWebSpeech();
 	}
@@ -789,6 +821,7 @@ export class ComposerVoiceEngine {
 		this.#turnGen += 1;
 		this.#headsetRefreshGen += 1;
 		this.#isWornHeadset = false;
+		this.#clearToolFillerTimer();
 		this.#clearDuckTimer();
 		this.#clearBargeInDetector();
 		this.#bargeIn = "none";
@@ -824,12 +857,20 @@ export class ComposerVoiceEngine {
 		this.#botWorking = false;
 		this.#transcribing = false;
 		this.#recentSpoken = [];
+		this.#activeTools = [];
+		this.#currentRunKey = undefined;
+		this.#currentRunFirst = undefined;
+		this.#runEpoch += 1;
+		this.#lastRealSpeechAt = 0;
+		this.#fillerCountOnRun = 0;
+		this.#speakingFiller = false;
 
 		this.mode = "off";
 		this.phase = "off";
 		this.muted = false;
 		this.level = 0;
 		this.caption = "";
+		this.spokenCaption = "";
 		this.error = undefined;
 		this.audioBlocked = false;
 		this.#onChange();
@@ -853,20 +894,65 @@ export class ComposerVoiceEngine {
 	handleViewSnapshot(view: unknown): void {
 		if (this.mode !== "realtime") return;
 		const snap = extractLiveAssistantSnapshot(view);
+		const wasBusy = this.#botBusy;
 		this.#botBusy = snap.busy || snap.live !== undefined;
 		this.#botWorking = snap.working;
 		this.#currentLiveKey = snap.live?.key;
+		this.#activeTools = snap.activeTools;
 
 		if (!this.#baselineInitialized) {
 			this.#baselineInitialized = true;
 			this.#lastCommittedId = snap.maxEntryId;
 			this.#baselineLiveKey = snap.live?.key;
+			this.#currentRunKey = snap.runKey;
+			this.#currentRunFirst = snap.runFirst;
 			if (snap.live !== undefined) {
 				this.#skippedLiveKeys.add(snap.live.key);
 				this.#skippedCommitKey = snap.live.key;
 			}
 			this.#recomputePhase();
 			return;
+		}
+
+		// Reset per-run filler counters only when a genuinely new run starts — NOT on pi-durable
+		// multi-round tool handOvers (which mint a new run.taskId while keeping run.first constant / turns > 0).
+		if (snap.busy) {
+			let isNewRun = !wasBusy || this.#currentRunKey === undefined;
+			if (!isNewRun) {
+				if (snap.runFirst !== undefined) {
+					if (this.#currentRunFirst === undefined) {
+						this.#currentRunFirst = snap.runFirst;
+						this.#currentRunKey = snap.runKey;
+					} else if (snap.runFirst !== this.#currentRunFirst) {
+						isNewRun = true;
+					}
+				} else if ((snap.runTurns === undefined || snap.runTurns === 0) && snap.runKey !== this.#currentRunKey) {
+					isNewRun = true;
+				} else {
+					this.#currentRunKey = snap.runKey;
+				}
+			}
+			if (isNewRun) {
+				this.#runEpoch += 1;
+				this.#currentRunKey = snap.runKey;
+				this.#currentRunFirst = snap.runFirst;
+				this.#fillerCountOnRun = 0;
+				this.#lastRealSpeechAt = 0;
+				this.#clearToolFillerTimer();
+			}
+		} else if (snap.live === undefined) {
+			if (this.#currentRunKey !== undefined || this.#currentRunFirst !== undefined) {
+				this.#runEpoch += 1;
+			}
+			this.#currentRunKey = undefined;
+			this.#currentRunFirst = undefined;
+			this.#fillerCountOnRun = 0;
+			this.#lastRealSpeechAt = 0;
+			this.#clearToolFillerTimer();
+		}
+
+		if (snap.activeTools.length === 0) {
+			this.#clearToolFillerTimer();
 		}
 
 		// Settle committed entries BEFORE reading snap.live so folded Chord snapshots
@@ -920,6 +1006,7 @@ export class ComposerVoiceEngine {
 					snap.live.text,
 					this.#spokenLiveOffset,
 					snap.live.closed,
+					{ earlyFirstClause: this.#spokenLiveOffset === 0 },
 				);
 				if (nextOffset !== this.#spokenLiveOffset) {
 					this.#spokenLiveOffset = nextOffset;
@@ -930,6 +1017,7 @@ export class ComposerVoiceEngine {
 			}
 		}
 
+		this.#syncToolNarrator();
 		this.#recomputePhase();
 	}
 
@@ -953,6 +1041,7 @@ export class ComposerVoiceEngine {
 				this.#restoreFromDuck();
 			} else {
 				this.#bargeIn = "none";
+				this.#syncToolNarrator();
 				this.#recomputePhase();
 			}
 			return;
@@ -976,6 +1065,7 @@ export class ComposerVoiceEngine {
 				if (wasDucked && this.#speaking) this.#restoreFromDuck();
 				else {
 					this.#bargeIn = "none";
+					this.#syncToolNarrator();
 					this.#recomputePhase();
 				}
 				return;
@@ -984,12 +1074,14 @@ export class ComposerVoiceEngine {
 			if (!meaningfulTranscript(spoken)) {
 				this.caption = "";
 				this.#bargeIn = "none";
+				this.#syncToolNarrator();
 				this.#recomputePhase();
 				return;
 			}
 			if (!wornHeadset && this.#isWithinEchoTail() && isEcho(spoken, this.#recentSpokenTexts())) {
 				this.caption = "";
 				this.#bargeIn = "none";
+				this.#syncToolNarrator();
 				this.#recomputePhase();
 				return;
 			}
@@ -998,12 +1090,15 @@ export class ComposerVoiceEngine {
 		// Whole-utterance stop command stops TTS + aborts running agent without sending a chat message.
 		if (isStopVoiceCommand(spoken)) {
 			this.caption = "";
+			const wasFiller = this.#speakingFiller;
 			this.#clearDuckTimer();
 			this.#clearBargeInDetector();
+			this.#clearToolFillerTimer();
+			this.#fillerCountOnRun = MAX_TOOL_FILLERS_PER_RUN;
 			this.#bargeIn = "none";
 			const wasSpeaking = this.#speaking;
 			this.#stopSpeaking(wasSpeaking);
-			if (this.#currentLiveKey !== undefined) {
+			if (!wasFiller && this.#currentLiveKey !== undefined) {
 				this.#skippedLiveKeys.add(this.#currentLiveKey);
 				this.#skippedCommitKey = this.#currentLiveKey;
 			}
@@ -1039,6 +1134,11 @@ export class ComposerVoiceEngine {
 		}
 		this.#bargeIn = "none";
 		this.#botBusy = true;
+		// Fresh budget & cooldown for the user's new/steered turn (steered runs keep pi.live.run.first constant).
+		this.#runEpoch += 1;
+		this.#fillerCountOnRun = 0;
+		this.#lastRealSpeechAt = 0;
+		this.#clearToolFillerTimer();
 		this.#recomputePhase();
 
 		try {
@@ -1148,14 +1248,88 @@ export class ComposerVoiceEngine {
 		}, this.#duckConfirmTimeoutMs);
 	}
 
+	#playEarcon(kind: VoiceEarconKind): void {
+		playVoiceEarcon(sharedPlayback.context, kind, this.#getPrefs().volume);
+	}
+
+	#clearToolFillerTimer(): void {
+		if (this.#toolFillerTimer !== undefined) {
+			clearTimeout(this.#toolFillerTimer);
+			this.#toolFillerTimer = undefined;
+		}
+	}
+
+	#syncToolNarrator(): void {
+		if (this.mode !== "realtime") {
+			this.#clearToolFillerTimer();
+			return;
+		}
+		const activity = classifyToolActivity(this.#activeTools, this.#getPrefs().lang);
+		if (activity === undefined || !activity.shouldNarrate || this.#fillerCountOnRun >= MAX_TOOL_FILLERS_PER_RUN) {
+			this.#clearToolFillerTimer();
+			return;
+		}
+		if (this.#toolFillerTimer !== undefined) return;
+		const gen = this.#sessionGen;
+		const epoch = this.#runEpoch;
+		const recentlySpoke =
+			this.#lastRealSpeechAt > 0 && this.#now() - this.#lastRealSpeechAt < TOOL_FILLER_SPEECH_COOLDOWN_MS;
+		const delay = this.#fillerCountOnRun === 0 && !recentlySpoke ? this.#toolGraceMs : this.#toolCheckInMs;
+
+		this.#toolFillerTimer = setTimeout(() => {
+			this.#toolFillerTimer = undefined;
+			if (this.#sessionGen !== gen || this.mode !== "realtime") return;
+			if (epoch !== this.#runEpoch || this.#fillerCountOnRun >= MAX_TOOL_FILLERS_PER_RUN) return;
+			const cur = classifyToolActivity(this.#activeTools, this.#getPrefs().lang);
+			if (cur === undefined || !cur.shouldNarrate) return;
+			if (
+				this.reading ||
+				this.#vad.speechActive ||
+				(this.#recognition !== undefined && this.caption.length > 0) ||
+				this.#transcribing ||
+				this.#bargeIn !== "none" ||
+				this.audioBlocked
+			) {
+				return;
+			}
+			const minGap = this.#fillerCountOnRun === 0 ? TOOL_FILLER_SPEECH_COOLDOWN_MS : this.#toolCheckInMs - 500;
+			if (this.#lastRealSpeechAt > 0 && this.#now() - this.#lastRealSpeechAt < minGap) {
+				this.#syncToolNarrator();
+				return;
+			}
+			const phrase = toolProgressPhrase(
+				cur.category as Exclude<ToolActivityCategory, "waiting">,
+				this.#getPrefs().lang,
+				this.#fillerCountOnRun,
+			);
+			this.#fillerCountOnRun += 1;
+			this.#enqueueFiller(phrase);
+		}, delay);
+	}
+
+	/** Speaks a brief deterministic progress status without suppressing real assistant answers. */
+	#enqueueFiller(phrase: string): void {
+		const clean = phrase.trim();
+		if (clean.length === 0 || this.mode !== "realtime") return;
+		this.#stopWebSpeech();
+		if (this.#bargeIn === "none") {
+			this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
+		}
+		this.#speakingFiller = true;
+		this.#ttsQueue.push(clean);
+		this.#drainTtsQueue();
+	}
+
 	/** Cuts TTS for confirmed voice barge-in WITHOUT wiping the in-progress VAD utterance or partial loop. */
 	#cutTtsForBargeIn(): void {
+		const wasFiller = this.#speakingFiller;
 		this.#clearDuckTimer();
 		this.#clearBargeInDetector();
 		this.#bargeIn = "confirmed";
 		this.#vad.ensureMinVoiced();
 		this.#stopSpeaking(false);
-		if (this.#currentLiveKey !== undefined) {
+		// Never mark the live assistant generation skipped when the user only interrupted a client-side progress filler.
+		if (!wasFiller && this.#currentLiveKey !== undefined) {
 			this.#skippedLiveKeys.add(this.#currentLiveKey);
 			this.#skippedCommitKey = this.#currentLiveKey;
 		}
@@ -1244,6 +1418,7 @@ export class ComposerVoiceEngine {
 			// Once worn headset cuts TTS, treat onset as min-voiced so crisp short stop commands aren't dropped.
 			this.#vad.beginSpeechFrom(seedChunks, Math.max(onsetMs, VAD_MIN_VOICED_MS));
 			this.#cutTtsForBargeIn();
+			this.#playEarcon("bargeIn");
 			this.#startPartialLoop(PARTIAL_INTERVAL_MS);
 			void this.#firePartialStt();
 			return;
@@ -1282,7 +1457,15 @@ export class ComposerVoiceEngine {
 		this.muted = false;
 		this.error = undefined;
 		this.caption = "";
+		this.spokenCaption = "";
 		this.audioBlocked = false;
+		this.#activeTools = [];
+		this.#currentRunKey = undefined;
+		this.#currentRunFirst = undefined;
+		this.#runEpoch += 1;
+		this.#lastRealSpeechAt = 0;
+		this.#fillerCountOnRun = 0;
+		this.#speakingFiller = false;
 		this.#baselineInitialized = false;
 		this.#baselineLiveKey = undefined;
 		this.#currentLiveKey = undefined;
@@ -1298,6 +1481,7 @@ export class ComposerVoiceEngine {
 
 		// CRITICAL (iOS Safari): unlock shared playback AudioContext synchronously BEFORE awaiting getUserMedia.
 		sharedPlayback.unlockSync(this.#getPrefs().volume);
+		this.#playEarcon("start");
 		sharedPlayback.claim(this.#owner, {
 			onLevel: (lvl) => {
 				if (this.#speaking && this.#bargeIn === "none") this.level = lvl;
@@ -1630,7 +1814,7 @@ export class ComposerVoiceEngine {
 		const myPartialSeq = ++this.#partialSeq;
 		const clipped = tailChunks(sourceChunks, sampleRate, PARTIAL_WINDOW_SEC);
 		const wav = encodeWav16kMono(clipped, sampleRate);
-		const langCode = this.#getPrefs().lang.slice(0, 2).toLowerCase();
+		const langCode = resolveSttLang(this.#getPrefs().lang);
 
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), PARTIAL_TIMEOUT_MS);
@@ -1723,7 +1907,7 @@ export class ComposerVoiceEngine {
 		this.#abortPartialStt();
 		this.#abortFinalStt();
 
-		const langCode = this.#getPrefs().lang.slice(0, 2).toLowerCase();
+		const langCode = resolveSttLang(this.#getPrefs().lang);
 		const controller = new AbortController();
 		let timedOut = false;
 		const timeout = setTimeout(() => {
@@ -1824,7 +2008,7 @@ export class ComposerVoiceEngine {
 		}
 
 		const activeMode = this.mode;
-		rec.lang = this.#getPrefs().lang;
+		rec.lang = resolveSpeechLang(this.#getPrefs().lang);
 		rec.continuous = false;
 		rec.interimResults = true;
 		let finalCaptured = "";
@@ -1878,6 +2062,8 @@ export class ComposerVoiceEngine {
 			} else if (activeMode === "dictate") {
 				this.stop();
 			} else if (this.#sessionGen === gen) {
+				this.caption = "";
+				this.#recomputePhase();
 				this.#maybeRestartWebSpeech();
 			}
 		};
@@ -1910,7 +2096,7 @@ export class ComposerVoiceEngine {
 	#enqueueSentences(sentences: readonly string[]): void {
 		const clean = sentences.flatMap((s) => chunkSpeechText(s.replace(/\s+/g, " "), MAX_COALESCED_TTS_CHARS));
 		if (clean.length === 0) return;
-		// If the user already cut TTS and is still finishing their interrupting utterance, don't talk over them.
+		// If the user already cut TTS via confirmed barge-in, don't talk over their live capture.
 		if (this.#bargeIn === "confirmed") {
 			if (this.#currentLiveKey !== undefined) {
 				this.#skippedLiveKeys.add(this.#currentLiveKey);
@@ -1918,6 +2104,17 @@ export class ComposerVoiceEngine {
 			}
 			return;
 		}
+		this.#clearToolFillerTimer();
+		// Real assistant text preempts any in-flight spoken progress filler immediately;
+		// if user was ducking the filler, preserve ducking so real TTS doesn't blast at 100%.
+		if (this.#speakingFiller) {
+			const wasDucked = this.#bargeIn === "ducked";
+			this.#stopSpeaking(false);
+			if (wasDucked) {
+				sharedPlayback.setDuck(this.#owner, BARGE_IN_DUCK_FACTOR, 0);
+			}
+		}
+		this.#lastRealSpeechAt = this.#now();
 		this.#stopWebSpeech();
 		// Re-duck an unconfirmed post-TTS utterance when a follow-up sentence arrives; only reset VAD when idle ("none").
 		if (this.#bargeIn === "pending") {
@@ -1972,6 +2169,8 @@ export class ComposerVoiceEngine {
 		this.#ttsQueue = [];
 		this.#ttsDraining = false;
 		this.#activeTtsBackend = "none";
+		this.#speakingFiller = false;
+		this.spokenCaption = "";
 		if (this.#ttsAbort !== undefined) {
 			this.#ttsAbort.abort();
 			this.#ttsAbort = undefined;
@@ -2002,10 +2201,24 @@ export class ComposerVoiceEngine {
 		}
 	}
 
+	#demoteDuckToPending(): void {
+		const activeUtterance = this.#vad.speechActive || this.#transcribing;
+		this.#bargeIn = activeUtterance ? "pending" : "none";
+		this.#overlappedSpeakerTts = activeUtterance && !this.#effectiveWornHeadset();
+		if (this.#partialTimer !== undefined) {
+			this.#stopPartialLoop();
+			if (this.#bargeIn === "pending" && !this.#transcribing) {
+				this.#startPartialLoop(PARTIAL_INTERVAL_MS);
+			}
+		}
+	}
+
 	#finishSpeaking(runGen: number): void {
 		if (this.#speakGen !== runGen) return;
 		this.#speaking = false;
 		this.#activeTtsBackend = "none";
+		this.#speakingFiller = false;
+		this.spokenCaption = "";
 		this.#spokeAt = this.#now();
 		this.#clearBargeInDetector();
 		if (this.#bargeIn === "ducked") {
@@ -2013,19 +2226,12 @@ export class ComposerVoiceEngine {
 			// so unconfirmed coughs/echoes never silence follow-up sentences while confirmed partials still promote.
 			this.#clearDuckTimer();
 			sharedPlayback.setDuck(this.#owner, 1, 0);
-			const activeUtterance = this.#vad.speechActive || this.#transcribing;
-			this.#bargeIn = activeUtterance ? "pending" : "none";
-			this.#overlappedSpeakerTts = activeUtterance && !this.#effectiveWornHeadset();
-			if (this.#partialTimer !== undefined) {
-				this.#stopPartialLoop();
-				if (this.#bargeIn === "pending" && !this.#transcribing) {
-					this.#startPartialLoop(PARTIAL_INTERVAL_MS);
-				}
-			}
+			this.#demoteDuckToPending();
 		} else if (this.#bargeIn === "none" && !this.#vad.speechActive) {
 			// Flush preRoll and block frames for 500ms after TTS ends so speaker echo never leaks into next utterance.
 			this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
 		}
+		this.#syncToolNarrator();
 		this.#recomputePhase();
 		this.#maybeRestartWebSpeech();
 	}
@@ -2051,15 +2257,18 @@ export class ComposerVoiceEngine {
 					this.#finishSpeaking(runGen);
 					return;
 				}
+				const livePrefs = this.#getPrefs();
 				this.#recordSpoken(piece);
+				this.spokenCaption = piece;
+				this.#onChange();
 				if (typeof window === "undefined" || !("speechSynthesis" in window)) {
 					nextBrowserSentence();
 					return;
 				}
 				const utt = new SpeechSynthesisUtterance(piece);
-				utt.lang = prefs.lang;
-				utt.volume = clampVolume(prefs.volume);
-				const voice = pickBrowserVoice(prefs.lang);
+				utt.lang = resolveSpeechLang(livePrefs.lang);
+				utt.volume = clampVolume(livePrefs.volume);
+				const voice = pickBrowserVoice(livePrefs.lang);
 				if (voice !== undefined) utt.voice = voice;
 				utt.onend = () => nextBrowserSentence();
 				utt.onerror = () => nextBrowserSentence();
@@ -2100,6 +2309,8 @@ export class ComposerVoiceEngine {
 						sentence = `${sentence} ${this.#ttsQueue.shift()!}`;
 					}
 					this.#recordSpoken(sentence);
+					this.spokenCaption = sentence;
+					this.#onChange();
 
 					const controller = new AbortController();
 					this.#ttsAbort = controller;
@@ -2211,19 +2422,12 @@ export class ComposerVoiceEngine {
 	}
 
 	#markAudioBlocked(): void {
+		this.#clearToolFillerTimer();
 		this.#clearDuckTimer();
 		this.#clearBargeInDetector();
 		this.#stopSpeaking(false);
 		if (this.#bargeIn === "ducked") {
-			const activeUtterance = this.#vad.speechActive || this.#transcribing;
-			this.#bargeIn = activeUtterance ? "pending" : "none";
-			this.#overlappedSpeakerTts = activeUtterance && !this.#effectiveWornHeadset();
-			if (this.#partialTimer !== undefined) {
-				this.#stopPartialLoop();
-				if (this.#bargeIn === "pending" && !this.#transcribing) {
-					this.#startPartialLoop(PARTIAL_INTERVAL_MS);
-				}
-			}
+			this.#demoteDuckToPending();
 		}
 		this.audioBlocked = true;
 		this.error = "Audio is blocked — tap the voice orb to enable playback.";
@@ -2350,6 +2554,15 @@ export class ComposerVoiceEngine {
 		} else {
 			this.phase = "listening";
 		}
+		if (
+			this.mode === "realtime" &&
+			this.phase === "working" &&
+			!this.audioBlocked &&
+			this.#bargeIn === "none" &&
+			this.#toolFillerTimer === undefined
+		) {
+			this.#syncToolNarrator();
+		}
 		this.#onChange();
 	}
 }
@@ -2388,7 +2601,9 @@ class VoiceEngineRegistry {
 		return () => {
 			engine.stop();
 			set.delete(engine);
-			if (set.size === 0) this.#all.delete(key);
+			if (set.size === 0) {
+				this.#all.delete(key);
+			}
 			this.notify();
 		};
 	}
@@ -2408,6 +2623,18 @@ class VoiceEngineRegistry {
 			latest = engine;
 		}
 		return latest;
+	}
+
+	/** Finds any active voice engine belonging to `session` across conversations (used for header mascot sync). */
+	findRunningForSession(session: string): ComposerVoiceEngine | undefined {
+		const prefix = `${session}#`;
+		for (const [key, set] of this.#all.entries()) {
+			if (!key.startsWith(prefix)) continue;
+			for (const engine of set) {
+				if (engine.mode !== "off") return engine;
+			}
+		}
+		return undefined;
 	}
 
 	stopAllExcept(except: ComposerVoiceEngine): void {

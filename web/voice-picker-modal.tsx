@@ -3,7 +3,7 @@ import { CloseIcon, useMessages } from "@earendil-works/pi-roam/v1/web";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { VOICE_TTS_PATH } from "../contract.ts";
 import { messages } from "../messages.ts";
-import { pcm16ToFloat32, splitEvenPcmBytes, type VoiceLang } from "../voice-helpers.ts";
+import { pcm16ToFloat32, resolveSpeechLang, splitEvenPcmBytes, type VoiceLang } from "../voice-helpers.ts";
 import styles from "./bots.module.css";
 import { pickBrowserVoice } from "./voice-engine.ts";
 import { ChevronLeftGlyph, ChevronRightGlyph, VolumeGlyph } from "./voice-icons.tsx";
@@ -153,7 +153,7 @@ export function VoicePickerModal({
 			if (status?.tts.available !== true) {
 				if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
 				const utt = new SpeechSynthesisUtterance(sampleText);
-				utt.lang = lang;
+				utt.lang = resolveSpeechLang(lang);
 				utt.volume = clampVolume(volume);
 				const v = pickBrowserVoice(lang);
 				if (v !== undefined) utt.voice = v;

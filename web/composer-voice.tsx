@@ -18,7 +18,7 @@ import {
 	type VoiceChatTarget,
 	voiceEngineRegistry,
 } from "./voice-engine.ts";
-import { MicGlyph, MicOffGlyph } from "./voice-icons.tsx";
+import { MicGlyph, MicOffGlyph, PhoneOffGlyph, StopSquareGlyph } from "./voice-icons.tsx";
 import { useVoicePreferences, useVoiceStatus } from "./voice-prefs.ts";
 
 const NO_READ = [] as const;
@@ -76,23 +76,24 @@ function blurKeyboardOnTouch(): void {
 /**
  * Single composer `controls` entry beside Send (`↑`):
  * - Session conversation: `[Dictate, Orb]` when idle -> `[Mute, Pulsing Orb]` when realtime is active.
+ *   Orb is a clean symmetric start/stop toggle; speaking over the bot or tapping Stop interrupts speech.
  * - New-session start screen (`where.session === undefined`): `[Dictate]` only.
  */
 export function ComposerVoiceControls({ where, insert, focus }: ComposerButtonProps) {
-	if (where.session !== undefined && where.conversation !== undefined) {
-		return (
-			<SessionComposerVoiceControl
-				conversation={where.conversation}
-				focus={focus}
-				insert={insert}
-				session={where.session}
-			/>
-		);
+	if (where.session === undefined || where.conversation === undefined) {
+		return <DraftDictateControl focus={focus} insert={insert} />;
 	}
-	return <DraftComposerVoiceControl focus={focus} insert={insert} />;
+	return (
+		<SessionComposerVoiceControl
+			conversation={where.conversation}
+			focus={focus}
+			insert={insert}
+			session={where.session}
+		/>
+	);
 }
 
-function DraftComposerVoiceControl({
+function DraftDictateControl({
 	insert,
 	focus,
 }: {
@@ -275,13 +276,7 @@ function SessionComposerVoiceControl({
 			? t("stopDictating")
 			: t("dictateMessage");
 
-	const orbLabel = !running
-		? t("startVoiceCall")
-		: blocked
-			? t("enableAudio")
-			: engine.reading
-				? t("interruptSpeech")
-				: t("stopVoiceCall");
+	const orbLabel = !running ? t("startVoiceCall") : blocked ? t("enableAudio") : t("stopVoiceCall");
 
 	const orbTitle = !running
 		? hasError
@@ -289,8 +284,8 @@ function SessionComposerVoiceControl({
 			: t("startVoiceCall")
 		: blocked
 			? t("enableAudio")
-			: engine.reading
-				? `${t("voiceSpeaking")} · ${t("interruptSpeech")}`
+			: muted && phase === "listening"
+				? `${t("voiceMicMuted")} · ${t("stopVoiceCall")}`
 				: `${phaseTooltip(phase, t)} · ${t("stopVoiceCall")}`;
 
 	const handleMicClick = () => {
@@ -384,27 +379,100 @@ function SessionComposerVoiceControl({
 }
 
 /**
- * Single compact non-wrapping status / live-caption line under the composer (`slot: "below"`).
- * Returns `null` when idle or quietly listening so `.below` takes zero height.
+ * Composer `slot: "below"` view:
+ * - Returns `null` when idle so `.below` takes zero height.
+ * - Shows a compact single-line live caption during Dictate or concise error notice.
+ * - Shows ONE slim single-line bar during Realtime Voice (status dot + concise human status/caption
+ *   + Stop while reading + End), keeping chat and mascot completely unobstructed.
  */
 export function ComposerVoiceStatus({ where }: ComposerButtonProps) {
 	const { t } = useMessages(messages);
 	useSyncExternalStore(voiceEngineRegistry.subscribe, () => voiceEngineRegistry.version);
+	const { prefs } = useVoicePreferences(where.session);
 
-	const engine = voiceEngineRegistry.get(composerVoiceKey(where.session, where.conversation));
+	const key = composerVoiceKey(where.session, where.conversation);
+	const engine = voiceEngineRegistry.get(key);
 	if (engine === undefined) return null;
 
-	if (engine.audioBlocked) {
+	if (engine.running) {
+		const toolActivity = engine.toolActivityFor(prefs.lang);
+		const rawCaption = engine.caption.length > 0 ? engine.caption : engine.spokenCaption;
+		const trailingCaption = extractTrailingCaption(rawCaption, 96);
+
+		const primaryText =
+			toolActivity !== undefined && (engine.phase === "working" || engine.speakingFiller)
+				? toolActivity.label
+				: engine.muted && engine.phase === "listening"
+					? t("voiceMicMuted")
+					: trailingCaption.length > 0
+						? trailingCaption
+						: phaseTooltip(engine.phase, t);
+
 		return (
-			<div className={styles.composerVoiceBelowError} data-voice-below="blocked" role="alert">
-				<span className={styles.composerVoiceBelowText}>{engine.error ?? t("enableAudio")}</span>
-				<button
-					className={styles.composerVoiceBelowAction}
-					onClick={() => engine.unblock()}
-					type="button"
-				>
-					{t("enableAudio")}
-				</button>
+			<div
+				className={styles.composerVoiceStripWrap}
+				data-voice-below={engine.audioBlocked ? "blocked" : engine.error !== undefined ? "error" : engine.phase}
+				data-voice-strip=""
+			>
+				{engine.audioBlocked ? (
+					<div className={styles.composerVoiceBelowError} data-voice-alert="blocked" role="alert">
+						<span className={styles.composerVoiceBelowText}>{engine.error ?? t("enableAudio")}</span>
+						<button
+							className={styles.composerVoiceBelowAction}
+							onClick={() => engine.unblock()}
+							type="button"
+						>
+							{t("enableAudio")}
+						</button>
+					</div>
+				) : engine.error !== undefined ? (
+					<div className={styles.composerVoiceBelowError} data-voice-alert="error" role="alert">
+						<span className={styles.composerVoiceBelowText}>{engine.error}</span>
+						<button
+							aria-label={t("voiceDismiss")}
+							className={styles.composerVoiceBelowAction}
+							onClick={() => engine.clearError()}
+							type="button"
+						>
+							×
+						</button>
+					</div>
+				) : null}
+
+				<div className={styles.composerVoiceStrip}>
+					<div className={styles.composerVoiceStripLead}>
+						<span aria-hidden="true" className={styles.composerVoiceBelowDot} data-phase={engine.phase} />
+						<span aria-live="polite" className={styles.composerVoiceBelowText} data-voice-caption="">
+							{primaryText}
+						</span>
+					</div>
+
+					<div className={styles.composerVoiceStripActions}>
+						{engine.reading && (
+							<button
+								aria-label={t("interruptSpeech")}
+								className={styles.composerVoiceChipBtn}
+								data-voice-interrupt=""
+								onClick={() => engine.interrupt()}
+								type="button"
+							>
+								<StopSquareGlyph />
+								<span>{t("interruptSpeech")}</span>
+							</button>
+						)}
+
+						<button
+							aria-label={t("stopVoiceCall")}
+							className={styles.composerVoiceEndBtn}
+							data-voice-end=""
+							onClick={() => engine.stop()}
+							type="button"
+						>
+							<PhoneOffGlyph />
+							<span>{t("voiceEndShort")}</span>
+						</button>
+					</div>
+				</div>
 			</div>
 		);
 	}
@@ -426,8 +494,7 @@ export function ComposerVoiceStatus({ where }: ComposerButtonProps) {
 	}
 
 	const liveText = extractTrailingCaption(engine.caption, 96);
-	const showLiveLine =
-		liveText.length > 0 || engine.phase === "transcribing" || engine.dictating;
+	const showLiveLine = liveText.length > 0 || engine.phase === "transcribing" || engine.dictating;
 	if (!showLiveLine) return null;
 
 	const text =

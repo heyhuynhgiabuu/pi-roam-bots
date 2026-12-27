@@ -10,8 +10,9 @@ export const VOICE_PROMPT = [
 	"them charitably), and your text replies are read aloud sentence by sentence. Reply in short, plain spoken sentences:",
 	"no Markdown, headings, bullet lists, tables, code blocks, URLs, or long file paths; state what matters first and",
 	"offer details on request.",
-	"Before calling tools, say in one short sentence what you are about to do so silence while you work is not confusing.",
-	"Direct answers need no announcement.",
+	"Before calling web search, research, bash, or multi-step tools, first say one brief phrase under ten words telling",
+	"the user what you are checking so silence while you work is not confusing. Direct answers and trivial single reads",
+	"need no announcement.",
 ].join(" ");
 
 export function voiceLanguageName(language: string): string {
@@ -24,6 +25,9 @@ export function voiceLanguageName(language: string): string {
 
 export function formatVoicePrompt(language: string | undefined): string {
 	if (language === undefined || language.toLowerCase().split("-")[0] === "en") return VOICE_PROMPT;
+	if (language.toLowerCase() === "auto") {
+		return `${VOICE_PROMPT} Match the language the person spoke: reply in natural Vietnamese (keeping English technical terms where natural) when they speak Vietnamese or mixed Vietnamese-English, and in English when they speak English.`;
+	}
 	const name = voiceLanguageName(language);
 	return `${VOICE_PROMPT} Speak ${name}: reply in ${name}, since your replies are read aloud in ${name}.`;
 }

@@ -201,7 +201,7 @@ export const AllAutomations = botsPlugin.selection("all-automations", {
 	],
 });
 
-export const VoiceLanguage = str({ min: 2, max: 20, pattern: "^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$" });
+export const VoiceLanguage = str({ min: 2, max: 20, pattern: "^(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3})$" });
 
 /**
  * Per-hold voice mode switch on a session's worker: while at least one caller holds it ON,

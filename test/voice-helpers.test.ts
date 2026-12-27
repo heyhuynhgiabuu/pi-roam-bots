@@ -9,6 +9,7 @@ import {
 	BARGE_IN_MIN_RMS_SPEAKER,
 	bargeInRmsThreshold,
 	chunkSpeechText,
+	classifyToolActivity,
 	deriveSttEngineLabel,
 	echoCancellationFor,
 	encodeWav16kMono,
@@ -27,11 +28,14 @@ import {
 	microphoneErrorMessage,
 	PlaybackEnvelopeRef,
 	pcm16ToFloat32,
+	resolveSpeechLang,
+	resolveSttLang,
 	speechOpenThreshold,
 	splitEvenPcmBytes,
 	stripMarkdownForSpeech,
 	summarizeTranscript,
 	tailChunks,
+	toolProgressPhrase,
 	VAD_MAX_LEVEL,
 	VAD_MIN_LEVEL,
 	voicePhaseToMascotProps,
@@ -630,5 +634,91 @@ describe("voice-helpers", () => {
 		// Fillers & hallucinations always rejected
 		assert.equal(isConfirmedBargeInTranscript("ừm", recent, true), false);
 		assert.equal(isConfirmedBargeInTranscript("Thank you.", recent, true), false);
+	});
+
+	it("classifies active/nested/waiting tools, resolves bilingual auto language, and supports safe earlyFirstClause flushing", () => {
+		assert.equal(resolveSttLang("auto"), "vi");
+		assert.equal(resolveSttLang("vi-VN"), "vi");
+		assert.equal(resolveSttLang("en-US"), "en");
+		assert.equal(resolveSpeechLang("auto"), "vi-VN");
+		assert.equal(resolveSpeechLang("en-US"), "en-US");
+
+		// extractLiveAssistantSnapshot filters done, null, & unoffered tools and includes nestedTools + runFirst/runTurns/runKey
+		const snap = extractLiveAssistantSnapshot({
+			entries: [],
+			docs: {
+				"pi.live": {
+					run: { taskId: 777, first: 42, turns: 2 },
+					tools: [
+						null,
+						{ callId: "c0", name: "read_file", status: "done" },
+						{ callId: "c1", name: "missing_tool", status: "running", unoffered: true },
+						{ callId: "c2", name: "invoke_subagent", status: "running" },
+					],
+					nestedTools: [null, { callId: "c2/n1", name: "search_web", status: "running" }],
+				},
+			},
+		});
+		assert.equal(snap.runTaskId, "777");
+		assert.equal(snap.runFirst, 42);
+		assert.equal(snap.runTurns, 2);
+		assert.equal(snap.runKey, "first:42");
+		assert.equal(snap.activeTools.length, 2);
+		const summary = classifyToolActivity(snap.activeTools, "auto");
+		assert.equal(summary?.category, "search", "nested leaf search_web must win over parent subagent");
+		assert.equal(summary?.shouldNarrate, true);
+		assert.equal(
+			classifyToolActivity([{ callId: "r-deep", name: "deep_research", status: "running", nested: false }], "auto")?.category,
+			"research",
+			"research tool names must not be shadowed by search regex",
+		);
+		assert.equal(
+			classifyToolActivity([{ callId: "r-grep", name: "grep_search", status: "running", nested: false }], "auto")?.category,
+			"read",
+			"local file/code search tools must classify as read rather than web search",
+		);
+		assert.ok(toolProgressPhrase("search", "auto", 0).includes("tìm"));
+		assert.ok(toolProgressPhrase("search", "en-US", 1).includes("Still"));
+
+		// Parked waiting/sleeping tools must NOT trigger spoken search narration
+		const waitSummary = classifyToolActivity(
+			[{ callId: "w1", name: "search_web", status: "waiting", nested: false }],
+			"vi-VN",
+		);
+		assert.equal(waitSummary?.category, "waiting");
+		assert.equal(waitSummary?.shouldNarrate, false);
+
+		// earlyFirstClause splits opening clause at >=42 chars on ", " while protecting inline backticks & numeric commas
+		const longClause = "Tao đã kiểm tra toàn bộ log của hệ thống mới nhất, mọi dịch vụ đều đang ổn định";
+		const noEarly = extractReadySentences(longClause, 0, false);
+		assert.deepEqual(noEarly.sentences, [], "default mode must wait for sentence punctuation");
+		const withEarly = extractReadySentences(longClause, 0, false, { earlyFirstClause: true });
+		assert.deepEqual(withEarly.sentences, ["Tao đã kiểm tra toàn bộ log của hệ thống mới nhất,"]);
+
+		const inlineBacktickComma = "Kiểm tra nhanh hàm `run(alpha, beta, gamma, delta, epsilon)` đang chạy tốt lắm rồi";
+		assert.deepEqual(
+			extractReadySentences(inlineBacktickComma, 0, false, { earlyFirstClause: true }).sentences,
+			[],
+			"earlyFirstClause must not split inside inline backticks",
+		);
+		const numericComma = "Tổng số request trong ngày hôm nay đạt mốc 1, 200, 500 lượt truy cập rất ổn";
+		assert.deepEqual(
+			extractReadySentences(numericComma, 0, false, { earlyFirstClause: true }).sentences,
+			[],
+			"earlyFirstClause must not split numeric thousands commas",
+		);
+
+		// Odd single backtick inside an already-closed fenced code block must NOT poison inInlineCode for later chunks
+		const fencedChunk1 = "```sh\n# don't break `odd tick\n``` First sentence after fence. ";
+		const f1 = extractReadySentences(fencedChunk1, 0, false);
+		assert.equal(f1.sentences.length, 1);
+		assert.ok(f1.sentences[0]!.includes("First sentence after fence."));
+		const fencedChunk2 = `${fencedChunk1}Second sentence streams cleanly. `;
+		const f2 = extractReadySentences(fencedChunk2, f1.nextOffset, false);
+		assert.deepEqual(
+			f2.sentences,
+			["Second sentence streams cleanly."],
+			"odd backtick inside closed fence in prefix must not stall subsequent streamed sentences",
+		);
 	});
 });

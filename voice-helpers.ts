@@ -3,7 +3,17 @@ import { POSES } from "@meowsora/bloub-core";
 import type { BotAvatar, MascotRenderProps } from "./bot-status.ts";
 
 export type VoicePhase = "idle" | "listening" | "thinking" | "speaking";
-export type VoiceLang = "vi-VN" | "en-US";
+export type VoiceLang = "auto" | "vi-VN" | "en-US";
+
+/** Resolves a `VoiceLang` preference to the STT query code (`"vi"` handles Vietnamese + English tech loanwords). */
+export function resolveSttLang(lang: VoiceLang): "vi" | "en" {
+	return lang === "en-US" ? "en" : "vi";
+}
+
+/** Resolves a `VoiceLang` preference to a valid BCP-47 tag for browser Web Speech & speechSynthesis. */
+export function resolveSpeechLang(lang: VoiceLang): "vi-VN" | "en-US" {
+	return lang === "en-US" ? "en-US" : "vi-VN";
+}
 
 /**
  * Maps a live Voice Mode phase to strictly valid `@meowsora/bloub-core` states & expressions.
@@ -274,13 +284,25 @@ export type LiveAssistantGeneration = {
 	readonly closed: boolean;
 };
 
+export type ActiveToolSlot = {
+	readonly callId: string;
+	readonly name: string;
+	readonly status: "pending" | "running" | "sleeping" | "waiting";
+	readonly nested: boolean;
+};
+
 export type LiveAssistantSnapshot = {
 	readonly committed: readonly CommittedAssistantEntry[];
 	readonly committedUsers: readonly CommittedUserEntry[];
 	readonly maxEntryId: number;
+	readonly runTaskId: string | undefined;
+	readonly runFirst: number | undefined;
+	readonly runTurns: number | undefined;
+	readonly runKey: string | undefined;
 	readonly live: LiveAssistantGeneration | undefined;
 	readonly busy: boolean;
 	readonly working: boolean;
+	readonly activeTools: readonly ActiveToolSlot[];
 };
 
 function extractAssistantText(message: AssistantModelMessage | undefined): {
@@ -306,7 +328,19 @@ function extractAssistantText(message: AssistantModelMessage | undefined): {
  */
 export function extractLiveAssistantSnapshot(view: unknown): LiveAssistantSnapshot {
 	if (view === null || typeof view !== "object") {
-		return { committed: [], committedUsers: [], maxEntryId: -1, live: undefined, busy: false, working: false };
+		return {
+			committed: [],
+			committedUsers: [],
+			maxEntryId: -1,
+			runTaskId: undefined,
+			runFirst: undefined,
+			runTurns: undefined,
+			runKey: undefined,
+			live: undefined,
+			busy: false,
+			working: false,
+			activeTools: [],
+		};
 	}
 	const v = view as {
 		readonly entries?: readonly {
@@ -319,8 +353,26 @@ export function extractLiveAssistantSnapshot(view: unknown): LiveAssistantSnapsh
 			Record<
 				string,
 				{
-					readonly run?: { readonly taskId?: unknown } | unknown;
-					readonly tools?: readonly { readonly status?: unknown }[];
+					readonly run?: { readonly taskId?: unknown; readonly first?: unknown; readonly turns?: unknown } | unknown;
+					readonly tools?: readonly (
+						| {
+								readonly callId?: unknown;
+								readonly name?: unknown;
+								readonly status?: unknown;
+								readonly unoffered?: unknown;
+						  }
+						| null
+						| undefined
+					)[];
+					readonly nestedTools?: readonly (
+						| {
+								readonly callId?: unknown;
+								readonly name?: unknown;
+								readonly status?: unknown;
+						  }
+						| null
+						| undefined
+					)[];
 					readonly generation?: {
 						readonly attempt?: unknown;
 						readonly message?: AssistantModelMessage;
@@ -371,7 +423,7 @@ export function extractLiveAssistantSnapshot(view: unknown): LiveAssistantSnapsh
 	let live: LiveAssistantGeneration | undefined;
 	const liveDoc = v.docs?.["pi.live"];
 	const runObj = liveDoc?.run !== null && typeof liveDoc?.run === "object"
-		? (liveDoc.run as { readonly taskId?: unknown })
+		? (liveDoc.run as { readonly taskId?: unknown; readonly first?: unknown; readonly turns?: unknown })
 		: undefined;
 	const rawTaskId = runObj?.taskId;
 	const taskId =
@@ -387,8 +439,119 @@ export function extractLiveAssistantSnapshot(view: unknown): LiveAssistantSnapsh
 		live = { key: `${taskId}:${attempt}`, attempt, text, closed };
 	}
 	const busy = Boolean(liveDoc?.run);
-	const working = Array.isArray(liveDoc?.tools) && liveDoc.tools.some((slot) => slot?.status !== "done");
-	return { committed, committedUsers, maxEntryId, live, busy, working };
+	const runTaskId = busy ? taskId : undefined;
+	const runFirst =
+		busy && typeof runObj?.first === "number" && Number.isFinite(runObj.first) ? runObj.first : undefined;
+	const runTurns =
+		busy && typeof runObj?.turns === "number" && Number.isFinite(runObj.turns) ? runObj.turns : undefined;
+	const runKey = !busy ? undefined : runFirst !== undefined ? `first:${runFirst}` : `task:${taskId}`;
+
+	const activeTools: ActiveToolSlot[] = [];
+	const pushSlot = (
+		slot:
+			| { readonly callId?: unknown; readonly name?: unknown; readonly status?: unknown; readonly unoffered?: unknown }
+			| null
+			| undefined,
+		nested: boolean,
+	) => {
+		if (slot === null || slot === undefined || typeof slot !== "object" || slot.unoffered === true) return;
+		const status = slot.status;
+		if (status !== "pending" && status !== "running" && status !== "sleeping" && status !== "waiting") return;
+		const callId = typeof slot.callId === "string" && slot.callId.length > 0 ? slot.callId : `tool-${activeTools.length}`;
+		const name = typeof slot.name === "string" ? slot.name : "";
+		activeTools.push({ callId, name, status, nested });
+	};
+	if (Array.isArray(liveDoc?.tools)) {
+		for (const slot of liveDoc.tools) pushSlot(slot, false);
+	}
+	if (Array.isArray(liveDoc?.nestedTools)) {
+		for (const slot of liveDoc.nestedTools) pushSlot(slot, true);
+	}
+	const working = activeTools.length > 0;
+	return { committed, committedUsers, maxEntryId, runTaskId, runFirst, runTurns, runKey, live, busy, working, activeTools };
+}
+
+export type ToolActivityCategory = "search" | "read" | "run" | "research" | "waiting" | "general";
+
+export type ToolActivitySummary = {
+	readonly category: ToolActivityCategory;
+	readonly label: string;
+	readonly count: number;
+	readonly shouldNarrate: boolean;
+};
+
+function toolCategoryForName(name: string): Exclude<ToolActivityCategory, "waiting"> {
+	if (/subagent|research|explore|agent|plan|delegate|swarm/i.test(name)) return "research";
+	if (/web|fetch|browse|http|curl|url|google/i.test(name)) return "search";
+	if (/read|grep|find|glob|ls|list|file|view|diff|git|inspect/i.test(name)) return "read";
+	if (/search|query/i.test(name)) return "search";
+	if (/bash|exec|shell|term|run|test|build|cmd|command/i.test(name)) return "run";
+	return "general";
+}
+
+/**
+ * Classifies live tool slots into a compact human-readable label and whether spoken progress
+ * narration is appropriate (never narrates parked `"waiting"`/`"sleeping"` slots as searching).
+ */
+export function classifyToolActivity(
+	tools: readonly ActiveToolSlot[],
+	lang: VoiceLang,
+): ToolActivitySummary | undefined {
+	if (tools.length === 0) return undefined;
+	const en = lang === "en-US";
+	const running = tools.filter((t) => t.status === "running" || t.status === "pending");
+	if (running.length === 0) {
+		return {
+			category: "waiting",
+			label: en ? "Waiting for input…" : "Đang chờ xác nhận…",
+			count: tools.length,
+			shouldNarrate: false,
+		};
+	}
+
+	// Prefer the newest active nested leaf tool for the visible label.
+	const leaf = [...running].reverse().find((t) => t.nested) ?? running.at(-1)!;
+	const category = toolCategoryForName(leaf.name);
+	const labels: Record<Exclude<ToolActivityCategory, "waiting">, readonly [string, string]> = {
+		search: ["Đang tìm kiếm web…", "Searching the web…"],
+		research: ["Đang nghiên cứu sâu…", "Researching…"],
+		run: ["Đang chạy lệnh kiểm tra…", "Running checks…"],
+		read: ["Đang xem mã nguồn…", "Checking files…"],
+		general: ["Đang xử lý…", "Working…"],
+	};
+	return {
+		category,
+		label: labels[category][en ? 1 : 0],
+		count: running.length,
+		shouldNarrate: true,
+	};
+}
+
+/** Varied, short spoken filler phrases while the agent executes tools/research silently. */
+export function toolProgressPhrase(
+	category: Exclude<ToolActivityCategory, "waiting">,
+	lang: VoiceLang,
+	checkInIndex: number,
+): string {
+	const en = lang === "en-US";
+	if (checkInIndex <= 0) {
+		switch (category) {
+			case "search":
+				return en ? "One sec, searching for that now." : "Đợi xíu nhé, đang tìm thông tin này.";
+			case "research":
+				return en ? "Give me a moment, digging into this." : "Đợi một chút nhé, đang nghiên cứu sâu phần này.";
+			case "run":
+				return en ? "One sec, running that check." : "Đợi xíu nhé, đang chạy kiểm tra.";
+			case "read":
+				return en ? "One moment, checking the files." : "Đợi xíu, đang xem qua mã nguồn.";
+			default:
+				return en ? "One moment, working on it." : "Đợi xíu nhé, đang xử lý.";
+		}
+	}
+	const followUps = en
+		? ["Still looking into this, almost there.", "Still wrapping up the details, hang on."]
+		: ["Vẫn đang tìm thêm chi tiết, sắp xong rồi.", "Vẫn đang xử lý tiếp, đợi thêm chút nhé."];
+	return followUps[(checkInIndex - 1) % followUps.length]!;
 }
 
 /**
@@ -400,6 +563,7 @@ export function extractReadySentences(
 	rawText: string,
 	spokenOffset: number,
 	flushRemainder: boolean,
+	opts?: { readonly earlyFirstClause?: boolean },
 ): { readonly sentences: readonly string[]; readonly nextOffset: number } {
 	const safeStart = Math.max(0, Math.min(spokenOffset, rawText.length));
 	const tail = rawText.slice(safeStart);
@@ -408,20 +572,33 @@ export function extractReadySentences(
 	const sentences: string[] = [];
 	let cursor = 0;
 
-	// Track whether we are inside a fenced code block starting from the beginning of rawText.
-	const prefixFences = (rawText.slice(0, safeStart).match(/```/g) ?? []).length;
+	// Track whether we are inside a fenced code block or inline backticks starting from rawText[0].
+	// Strip already-closed fenced blocks first so single backticks inside code blocks never poison inline-code state.
+	const prefix = rawText.slice(0, safeStart);
+	const prefixFences = (prefix.match(/```/g) ?? []).length;
 	let inCodeFence = prefixFences % 2 === 1;
+	const prefixOutsideFences = prefix.replace(/```[\s\S]*?```/g, "").replace(/```/g, "");
+	const prefixNonFenceTicks = (prefixOutsideFences.match(/`/g) ?? []).length;
+	let inInlineCode = !inCodeFence && prefixNonFenceTicks % 2 === 1;
 	let openBrackets = 0;
+	const allowEarlyClause = opts?.earlyFirstClause === true && safeStart === 0;
 
 	for (let i = 0; i < tail.length; i++) {
 		if (tail.startsWith("```", i)) {
 			inCodeFence = !inCodeFence;
+			if (inCodeFence) inInlineCode = false;
 			i += 2;
 			continue;
 		}
 		if (inCodeFence) continue;
 
 		const ch = tail[i]!;
+		if (ch === "`") {
+			inInlineCode = !inInlineCode;
+			continue;
+		}
+		if (inInlineCode) continue;
+
 		if (ch === "[") {
 			openBrackets += 1;
 			continue;
@@ -438,8 +615,14 @@ export function extractReadySentences(
 		const isSentencePunct =
 			(ch === "." || ch === "!" || ch === "?") &&
 			(next === " " || next === "\n" || next === "\t" || (flushRemainder && next === undefined));
+		const isEarlyClausePunct =
+			allowEarlyClause &&
+			sentences.length === 0 &&
+			(ch === "," || ch === ";" || ch === ":") &&
+			(next === " " || next === "\t") &&
+			!(ch === "," && /\d/.test(prev) && next !== undefined && /\d/.test(tail[i + 2] ?? ""));
 
-		if (!isNewlineBreak && !isSentencePunct) continue;
+		if (!isNewlineBreak && !isSentencePunct && !isEarlyClausePunct) continue;
 
 		// Skip decimals / version numbers like "3.14" or "v0.5" and numbered lists like "1. "
 		if (ch === ".") {
@@ -449,7 +632,8 @@ export function extractReadySentences(
 
 		const candidate = tail.slice(cursor, i + 1);
 		const trimmedLen = candidate.trim().length;
-		if (isNewlineBreak ? trimmedLen < 28 : trimmedLen < 18) continue;
+		const minLen = isEarlyClausePunct ? 42 : isNewlineBreak ? 28 : 18;
+		if (trimmedLen < minLen) continue;
 
 		const clean = stripMarkdownForSpeech(candidate).replace(/\s+/g, " ").trim();
 		if (clean.length > 0) sentences.push(clean);

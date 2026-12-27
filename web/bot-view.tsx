@@ -3,14 +3,32 @@ import type { SelectionRow, SessionId, ThingId } from "@earendil-works/pi-roam/v
 import { DockToRightIcon, useMessages } from "@earendil-works/pi-roam/v1/web";
 import { TitleBarItem, TitleBarTitle } from "@earendil-works/pi-roam/v1/web/chrome";
 import { SessionFrame } from "@earendil-works/pi-roam/v1/web/coding";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { messages } from "../messages.ts";
-import { BotMascot } from "./bot-mascot.tsx";
+import { type VoicePhase, voicePhaseToMascotProps } from "../voice-helpers.ts";
+import { BotMascot, useMediaFlag } from "./bot-mascot.tsx";
 import { BotPanel } from "./bot-panel.tsx";
 import type { BotItem } from "./bots-data.ts";
 import styles from "./bots.module.css";
+import { type ComposerVoicePhase, voiceEngineRegistry } from "./voice-engine.ts";
 import { VoicePickerModal } from "./voice-picker-modal.tsx";
 import { useAudioInputs, useVoicePreferences, useVoiceStatus } from "./voice-prefs.ts";
+
+function toMascotVoicePhase(phase: ComposerVoicePhase): VoicePhase {
+	switch (phase) {
+		case "listening":
+		case "hearing":
+		case "transcribing":
+			return "listening";
+		case "thinking":
+		case "working":
+			return "thinking";
+		case "speaking":
+			return "speaking";
+		default:
+			return "idle";
+	}
+}
 
 export function BotSessionView({
 	session,
@@ -45,6 +63,20 @@ export function BotSessionView({
 	const { devices: audioInputs } = useAudioInputs();
 	const [pickerOpen, setPickerOpen] = useState(false);
 
+	const activeVoicePhase = useSyncExternalStore(
+		voiceEngineRegistry.subscribe,
+		() => voiceEngineRegistry.findRunningForSession(session)?.phase,
+	);
+	const reducedMotion = useMediaFlag("(prefers-reduced-motion: reduce)");
+	const coarsePointer = useMediaFlag("(pointer: coarse)");
+	const mascotVoiceMotion =
+		bot !== undefined && activeVoicePhase !== undefined
+			? voicePhaseToMascotProps(toMascotVoicePhase(activeVoicePhase), bot.avatar, {
+					reducedMotion,
+					coarsePointer,
+				})
+			: undefined;
+
 	const botName = bot?.name ?? sessionName;
 
 	return (
@@ -54,7 +86,13 @@ export function BotSessionView({
 					<TitleBarTitle
 						icon={
 							bot !== undefined ? (
-								<BotMascot avatar={bot.avatar} label={bot.name} size={20} status={bot.status.kind} />
+								<BotMascot
+									avatar={bot.avatar}
+									label={bot.name}
+									motionOverride={mascotVoiceMotion}
+									size={20}
+									status={bot.status.kind}
+								/>
 							) : undefined
 						}
 						title={botName}
@@ -91,6 +129,7 @@ export function BotSessionView({
 								activeHeader
 								avatar={bot.avatar}
 								label={bot.name}
+								motionOverride={mascotVoiceMotion}
 								size={32}
 								status={bot.status.kind}
 							/>

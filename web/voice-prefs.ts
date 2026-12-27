@@ -61,15 +61,25 @@ export function clampVolume(value: number): number {
 function readPrefs(session?: SessionId): VoicePreferences {
 	try {
 		const rawLang = localStorage.getItem(LANG_KEY);
-		const lang: VoiceLang = rawLang === "en-US" ? "en-US" : "vi-VN";
+		const lang: VoiceLang = rawLang === "en-US" ? "en-US" : rawLang === "vi-VN" ? "vi-VN" : "auto";
 		const rawVol = localStorage.getItem(VOLUME_KEY);
 		const volume = rawVol === null ? 1 : clampVolume(Number(rawVol));
 		const micDeviceId = localStorage.getItem(MIC_DEVICE_KEY) ?? "";
 		const globalVoice = localStorage.getItem(DEFAULT_VOICE_KEY) ?? "";
 		const sessionVoice = session !== undefined ? (localStorage.getItem(voiceChoiceKey(session)) ?? "") : "";
-		return { lang, volume, micDeviceId, voiceId: sessionVoice || globalVoice };
+		return {
+			lang,
+			volume,
+			micDeviceId,
+			voiceId: sessionVoice || globalVoice,
+		};
 	} catch {
-		return { lang: "vi-VN", volume: 1, micDeviceId: "", voiceId: "" };
+		return {
+			lang: "auto",
+			volume: 1,
+			micDeviceId: "",
+			voiceId: "",
+		};
 	}
 }
 

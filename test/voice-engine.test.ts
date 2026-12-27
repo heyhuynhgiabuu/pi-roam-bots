@@ -816,7 +816,11 @@ function installFakeWebAudio(): {
 		readonly pendingRamp: { startTime: number; startValue: number; endTime: number; target: number } | null;
 		readonly cancelCalls: number[];
 	};
-	readonly sources: { stopped: boolean; onended: (() => void) | null }[];
+	readonly sources: {
+		stopped: boolean;
+		onended: (() => void) | null;
+	}[];
+	readonly earconCount: () => number;
 	readonly restore: () => void;
 } {
 	const globalObj = globalThis as unknown as {
@@ -878,7 +882,12 @@ function installFakeWebAudio(): {
 			pendingRamp = { startTime, startValue: baseValue, endTime, target };
 		},
 	};
-	const sources: { stopped: boolean; onended: (() => void) | null }[] = [];
+	const sources: {
+		stopped: boolean;
+		onended: (() => void) | null;
+	}[] = [];
+	let oscCreated = 0;
+	let mainGainBound = false;
 
 	class FakeAudioBuffer {
 		readonly sampleRate: number;
@@ -929,7 +938,46 @@ function installFakeWebAudio(): {
 			};
 		}
 		createGain() {
-			return { gain: gainParam, connect() {} };
+			if (!mainGainBound) {
+				mainGainBound = true;
+				return { gain: gainParam, connect() {}, disconnect() {} };
+			}
+			// Isolated local gain node (e.g., earcons) must not alias playback gainParam.
+			let localVal = 1;
+			return {
+				gain: {
+					get value() {
+						return localVal;
+					},
+					set value(v: number) {
+						localVal = v;
+					},
+					setValueAtTime(val: number) {
+						localVal = val;
+					},
+					cancelScheduledValues() {},
+					linearRampToValueAtTime(target: number) {
+						localVal = target;
+					},
+					exponentialRampToValueAtTime(target: number) {
+						localVal = target;
+					},
+				},
+				connect() {},
+				disconnect() {},
+			};
+		}
+		createOscillator() {
+			oscCreated += 1;
+			return {
+				type: "sine",
+				frequency: { setValueAtTime() {} },
+				onended: null as (() => void) | null,
+				connect() {},
+				disconnect() {},
+				start() {},
+				stop() {},
+			};
 		}
 		createAnalyser() {
 			return { fftSize: 512, smoothingTimeConstant: 0.55, getByteTimeDomainData() {} };
@@ -971,6 +1019,7 @@ function installFakeWebAudio(): {
 		ctxRef,
 		gainParam,
 		sources,
+		earconCount: () => oscCreated,
 		restore: () => {
 			for (const c of createdCtxs) c.state = "closed";
 			if (prevWindow === undefined) delete globalObj.window;
@@ -2454,6 +2503,493 @@ describe("ComposerVoiceEngine B1-hybrid live barge-in", () => {
 		} finally {
 			if (prevNavDesc === undefined) delete (globalThis as unknown as { navigator?: unknown }).navigator;
 			else Object.defineProperty(globalThis, "navigator", prevNavDesc);
+			audio.restore();
+		}
+	});
+
+	it("narrates silent tool/research runs, preempts fillers without losing ducking or skipping live keys, resolves auto bilingual, emits start/bargeIn earcons only, and stops symmetrically on toggleRealtime", async () => {
+		const audio = installFakeWebAudio();
+		try {
+			let now = 700_000;
+			const sent: string[] = [];
+			const ttsPayloads: string[] = [];
+			const sttUrls: string[] = [];
+			const prefs = { ...makePrefs(), lang: "auto" as const };
+			const chat = makeChat(sent, { count: 0 }, { entries: [{ id: 1, model: [] }], docs: {} });
+
+			const engine = new ComposerVoiceEngine(
+				() => chat,
+				() => prefs,
+				() => makeStatus(true, true),
+				() => {},
+				{
+					fetchFn: async (input, init) => {
+						const url = String(input);
+						if (url.includes("/voice/tts")) {
+							ttsPayloads.push(String(init?.body ?? ""));
+							return new Response(new Uint8Array(64), { status: 200 });
+						}
+						sttUrls.push(url);
+						return new Response(JSON.stringify({ text: "Kiểm tra giúp tao" }), { status: 200 });
+					},
+					now: () => now,
+					headersFn: () => ({}),
+					openCapture: () => {},
+					isWornHeadset: () => false,
+					toolGraceMs: 30,
+					toolCheckInMs: 55,
+				},
+			);
+
+			const unreg = voiceEngineRegistry.register("sess-ux#1", engine);
+			engine.toggleRealtime();
+			await new Promise((r) => setTimeout(r, 15));
+			assert.equal(voiceEngineRegistry.findRunningForSession("sess-ux"), engine);
+			assert.equal(audio.earconCount(), 2, "start earcon (2 tones) must fire on realtime open");
+
+			// 1. Parked waiting tool slot must NOT trigger spoken search filler or earcon
+			engine.handleViewSnapshot({
+				entries: [{ id: 1, model: [] }],
+				docs: {
+					"pi.live": {
+						run: { taskId: 1001 },
+						tools: [{ callId: "w1", name: "search_web", status: "waiting" }],
+					},
+				},
+			});
+			await new Promise((r) => setTimeout(r, 50));
+			assert.equal(ttsPayloads.length, 0, "waiting tool must not trigger spoken search filler");
+
+			// 2. Active silent search tool triggers spoken filler after toolGraceMs (30ms) with NO noisy toolStart earcon
+			const earconsBeforeTool = audio.earconCount();
+			engine.handleViewSnapshot({
+				entries: [{ id: 1, model: [] }],
+				docs: {
+					"pi.live": {
+						run: { taskId: 1002 },
+						tools: [{ callId: "s1", name: "search_web", status: "running" }],
+					},
+				},
+			});
+			assert.equal(audio.earconCount(), earconsBeforeTool, "tool start must stay whisper-quiet (no toolStart earcon)");
+			assert.equal(engine.toolActivityFor("auto")?.label, "Đang tìm kiếm web…");
+			assert.equal(engine.toolActivityFor("en-US")?.label, "Searching the web…");
+			await new Promise((r) => setTimeout(r, 55));
+			assert.equal(ttsPayloads.length, 1, "silent search_web tool must trigger spoken filler");
+			assert.equal(engine.speakingFiller, true);
+			assert.ok(engine.spokenCaption.includes("tìm"), `expected search filler caption, got ${engine.spokenCaption}`);
+
+			// 2a. User ducks the filler, then REAL assistant answer arrives -> MUST preempt filler AND preserve ducking (0.12)!
+			audio.ctxRef.current!.currentTime = 5.0;
+			for (let i = 0; i < 8; i++) {
+				now += 20;
+				engine.processCaptureFrame(new Float32Array(320).fill(0.04), 16_000);
+			}
+			assert.equal(engine.ducked, true);
+			audio.ctxRef.current!.currentTime += 0.03;
+			assert.ok(Math.abs(audio.gainParam.value - 0.12) < 1e-6);
+
+			engine.handleViewSnapshot({
+				entries: [{ id: 1, model: [] }],
+				docs: {
+					"pi.live": {
+						run: { taskId: 1002 },
+						generation: {
+							attempt: 1,
+							message: { role: "assistant", content: [{ type: "text", text: "Tìm thấy kết quả chính xác rồi nhé. " }] },
+						},
+					},
+				},
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			assert.equal(engine.speakingFiller, false, "real answer must preempt filler");
+			assert.equal(engine.ducked, true, "preempting a ducked filler must keep ducked state");
+			assert.ok(
+				Math.abs(audio.gainParam.value - 0.12) < 1e-6,
+				`preempting ducked filler must preserve 0.12 gain, got ${audio.gainParam.value}`,
+			);
+			assert.equal(ttsPayloads.length, 2, "real answer must enqueue immediately");
+
+			// Clear cough to restore duck cleanly, then finish TTS
+			for (let i = 0; i < 45; i++) {
+				now += 20;
+				engine.processCaptureFrame(new Float32Array(320).fill(0.0003), 16_000);
+			}
+			for (const src of audio.sources) {
+				if (!src.stopped && src.onended !== null) {
+					src.stopped = true;
+					src.onended();
+				}
+			}
+
+			// 2b. Interrupting a filler fires 1 bargeIn earcon and must NOT add #currentLiveKey to #skippedLiveKeys
+			now += 10_000;
+			engine.handleViewSnapshot({
+				entries: [{ id: 1, model: [] }],
+				docs: {
+					"pi.live": {
+						run: { taskId: 1003 },
+						tools: [{ callId: "r1", name: "invoke_subagent", status: "running" }],
+						generation: {
+							attempt: 1,
+							message: { role: "assistant", content: [{ type: "text", text: "" }] },
+						},
+					},
+				},
+			});
+			await new Promise((r) => setTimeout(r, 55));
+			assert.equal(engine.speakingFiller, true);
+			const earconsBeforeInterrupt = audio.earconCount();
+			engine.interrupt();
+			assert.equal(audio.earconCount(), earconsBeforeInterrupt + 1, "interrupt while speaking must emit bargeIn earcon");
+			assert.equal(engine.speakingFiller, false);
+			const ttsBeforeReal = ttsPayloads.length;
+			engine.handleViewSnapshot({
+				entries: [{ id: 1, model: [] }],
+				docs: {
+					"pi.live": {
+						run: { taskId: 1003 },
+						generation: {
+							attempt: 1,
+							message: { role: "assistant", content: [{ type: "text", text: "Kết quả nghiên cứu hoàn chỉnh đã về rồi. " }] },
+						},
+					},
+				},
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			assert.equal(ttsPayloads.length, ttsBeforeReal + 1, "interrupting a filler must NOT skip subsequent real answer");
+
+			// 3. 1x 48kHz 1024-sample speaker echo stays phase-locked and blocked
+			for (const src of audio.sources) {
+				if (!src.stopped && src.onended !== null) {
+					src.stopped = true;
+					src.onended();
+				}
+			}
+			audio.ctxRef.current!.currentTime = 10.0;
+			engine.handleViewSnapshot({
+				entries: [{ id: 1, model: [] }],
+				docs: {
+					"pi.live": {
+						run: { taskId: 1004 },
+						generation: {
+							attempt: 1,
+							message: { role: "assistant", content: [{ type: "text", text: "Câu trả lời tốc độ chuẩn để kiểm tra echo. " }] },
+						},
+					},
+				},
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			const micRate = 48_000;
+			const echo1x = new Float32Array(micRate);
+			for (let s = 0; s < echo1x.length; s++) {
+				const origBin = Math.floor((s / micRate) / 0.01);
+				echo1x[s] = (origBin % 5 === 0 ? 0.25 : origBin % 3 === 0 ? 0.03 : 0.14) * 0.2;
+			}
+			for (let off = 0; off + 1024 <= 48_000 * 0.45; off += 1024) {
+				audio.ctxRef.current!.currentTime = 10.02 + 0.08 + (off + 1024) / micRate;
+				now += (1024 / micRate) * 1000;
+				engine.processCaptureFrame(echo1x.subarray(off, off + 1024), micRate);
+			}
+			assert.equal(engine.ducked, false, "1x playback echo must remain phase-locked and blocked");
+			for (const src of audio.sources) {
+				if (!src.stopped && src.onended !== null) {
+					src.stopped = true;
+					src.onended();
+				}
+			}
+
+			// 4. Hands-free VAD + "auto" bilingual STT query (?lang=vi, never ?lang=au!) with NO noisy commit earcon
+			engine.handleViewSnapshot({ entries: [{ id: 1, model: [] }], docs: {} });
+			now += 1_500;
+			const earconsBeforeSpeech = audio.earconCount();
+			for (let i = 0; i < 15; i++) {
+				now += 20;
+				engine.processCaptureFrame(new Float32Array(320).fill(0.025), 16_000);
+			}
+			for (let i = 0; i < 50; i++) {
+				now += 20;
+				engine.processCaptureFrame(new Float32Array(320).fill(0.0003), 16_000);
+			}
+			await new Promise((r) => setTimeout(r, 25));
+			assert.deepEqual(sent, ["Kiểm tra giúp tao"]);
+			assert.equal(audio.earconCount(), earconsBeforeSpeech, "routine silence commit must emit no commit earcon");
+			assert.ok(
+				sttUrls.some((u) => u.includes("lang=vi")) && !sttUrls.some((u) => u.includes("lang=au")),
+				`auto language must resolve to lang=vi, got: ${sttUrls.join(", ")}`,
+			);
+
+			// 5. Multi-round pi-durable handOver (changing taskId on every tool round with constant first & incrementing turns)
+			// MUST NOT reset #fillerCountOnRun and MUST cap spoken fillers at 3 total across the whole run!
+			engine.handleViewSnapshot({ entries: [{ id: 1, model: [] }], docs: {} });
+			now += 15_000;
+			const ttsBeforeCap = ttsPayloads.length;
+			for (let round = 0; round < 6; round++) {
+				engine.handleViewSnapshot({
+					entries: [{ id: 1, model: [] }],
+					docs: {
+						"pi.live": {
+							run: { taskId: 2000 + round, first: 500, turns: round },
+							tools: [{ callId: `step-${round}`, name: "search_web", status: "running" }],
+						},
+					},
+				});
+				await new Promise((r) => setTimeout(r, 70));
+				now += 15_000;
+				for (const src of audio.sources) {
+					if (!src.stopped && src.onended !== null) {
+						src.stopped = true;
+						src.onended();
+					}
+				}
+			}
+			assert.equal(
+				ttsPayloads.length - ttsBeforeCap,
+				3,
+				`multi-round handOver run must cap spoken fillers at 3 total, got ${ttsPayloads.length - ttsBeforeCap}`,
+			);
+
+			// 5b. Steering an exhausted active run (same run.first=500!) via voice resets filler budget cleanly
+			const ttsBeforeSteer = ttsPayloads.length;
+			for (let i = 0; i < 15; i++) {
+				now += 20;
+				engine.processCaptureFrame(new Float32Array(320).fill(0.025), 16_000);
+			}
+			for (let i = 0; i < 50; i++) {
+				now += 20;
+				engine.processCaptureFrame(new Float32Array(320).fill(0.0003), 16_000);
+			}
+			await new Promise((r) => setTimeout(r, 70));
+			assert.equal(
+				ttsPayloads.length - ttsBeforeSteer,
+				1,
+				"steered voice turn on the same run.first must get a fresh narrator budget",
+			);
+			for (const src of audio.sources) {
+				if (!src.stopped && src.onended !== null) {
+					src.stopped = true;
+					src.onended();
+				}
+			}
+
+			// 6. Real hands-free voice follow-up cycle: Turn 1 commits & goes idle (setting #lastRealSpeechAt on commit),
+			// user speaks Turn 2 within 1.2s (< 5000ms cooldown) via VAD -> handleFinalTranscript -> optimistic #botBusy = true,
+			// Turn 2 arrives with runFirst + search_web while a brief <200ms VAD cough blocks the grace timer,
+			// then cough settles quietly (NO new snapshot) -> #recomputePhase() re-arms narrator and filler fires at toolGraceMs!
+			engine.handleViewSnapshot({
+				entries: [
+					{ id: 1, model: [] },
+					{
+						id: 50,
+						kind: "pi.assistant",
+						model: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Câu trả lời lượt trước vừa xong" }] }],
+					},
+				],
+				docs: {},
+			});
+			await new Promise((r) => setTimeout(r, 20));
+			for (const src of audio.sources) {
+				if (!src.stopped && src.onended !== null) {
+					src.stopped = true;
+					src.onended();
+				}
+			}
+			now += 1_200; // past ECHO_GUARD_MS (600ms), well below TOOL_FILLER_SPEECH_COOLDOWN_MS (5000ms)
+			for (let i = 0; i < 15; i++) {
+				now += 20;
+				engine.processCaptureFrame(new Float32Array(320).fill(0.025), 16_000);
+			}
+			for (let i = 0; i < 50; i++) {
+				now += 20;
+				engine.processCaptureFrame(new Float32Array(320).fill(0.0003), 16_000);
+			}
+			await new Promise((r) => setTimeout(r, 25));
+			assert.equal(engine.phase, "thinking", "optimistic #botBusy must set phase to thinking before Turn 2 snapshot");
+
+			// Start brief <200ms cough (6 frames = 120ms: >=100ms opens VAD speechActive, <200ms discards quietly)
+			for (let i = 0; i < 6; i++) {
+				now += 20;
+				engine.processCaptureFrame(new Float32Array(320).fill(0.025), 16_000);
+			}
+			assert.equal(engine.phase, "hearing", "brief 120ms cough must open VAD speechActive before snapshot");
+			const ttsBeforeFollowUp = ttsPayloads.length;
+			engine.handleViewSnapshot({
+				entries: [
+					{ id: 1, model: [] },
+					{
+						id: 50,
+						kind: "pi.assistant",
+						model: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Câu trả lời lượt trước vừa xong" }] }],
+					},
+				],
+				docs: {
+					"pi.live": {
+						run: { taskId: 2200, first: 700, turns: 0 },
+						tools: [{ callId: "s-followup", name: "search_web", status: "running" }],
+					},
+				},
+			});
+			await new Promise((r) => setTimeout(r, 45));
+			assert.equal(ttsPayloads.length, ttsBeforeFollowUp, "filler must not speak while VAD speechActive is true");
+
+			// Cough settles quietly (<200ms voiced -> discarded as quiet) with NO new snapshot -> re-arms narrator cleanly!
+			for (let i = 0; i < 50; i++) {
+				now += 20;
+				engine.processCaptureFrame(new Float32Array(320).fill(0.0003), 16_000);
+			}
+			await new Promise((r) => setTimeout(r, 55));
+			assert.equal(
+				ttsPayloads.length - ttsBeforeFollowUp,
+				1,
+				"optimistic follow-up run must reset #lastRealSpeechAt and re-arm narrator after transient VAD cough discard",
+			);
+
+			// 7. Symmetric Option B: toggleRealtime() while reading MUST stop the call immediately (never stay stuck on)
+			assert.equal(engine.reading, true);
+			engine.toggleRealtime();
+			assert.equal(engine.running, false, "toggleRealtime() must stop immediately even while reading");
+			assert.equal(engine.mode, "off");
+
+			// 8. Volume === 0 keeps earcons completely silent
+			const earconsBeforeZeroVol = audio.earconCount();
+			prefs.volume = 0;
+			engine.toggleRealtime();
+			assert.equal(audio.earconCount(), earconsBeforeZeroVol, "volume === 0 must suppress start earcon");
+			engine.stop();
+
+			// 9. Browser Web Speech fallback: tool narrator yields during active interim user speech
+			// (never aborts speech or strands phase="hearing"), then re-arms cleanly after empty onend.
+			const win = (globalThis as unknown as { window: Record<string, unknown> }).window;
+			type MockRecInst = {
+				lang: string;
+				continuous: boolean;
+				interimResults: boolean;
+				onresult: ((ev: { results: { length: number; [k: number]: { isFinal: boolean; 0: { transcript: string } } } }) => void) | null;
+				onerror: ((ev: { error?: string }) => void) | null;
+				onend: (() => void) | null;
+				aborted: boolean;
+				start(): void;
+				stop(): void;
+				abort(): void;
+			};
+			let activeRec: MockRecInst | undefined;
+			class FakeWebSpeechRec implements MockRecInst {
+				lang = "";
+				continuous = false;
+				interimResults = true;
+				onresult: MockRecInst["onresult"] = null;
+				onerror: MockRecInst["onerror"] = null;
+				onend: MockRecInst["onend"] = null;
+				aborted = false;
+				start() {
+					activeRec = this;
+				}
+				stop() {}
+				abort() {
+					this.aborted = true;
+				}
+			}
+			const prevRec = win.SpeechRecognition;
+			const prevWebkitRec = win.webkitSpeechRecognition;
+			win.SpeechRecognition = FakeWebSpeechRec;
+			win.webkitSpeechRecognition = undefined;
+			try {
+				const wsTts: string[] = [];
+				const wsStops = { count: 0 };
+				const wsEngine = new ComposerVoiceEngine(
+					() => makeChat([], wsStops, { entries: [{ id: 1, model: [] }], docs: {} }),
+					() => ({ ...makePrefs(), lang: "auto" as const }),
+					() => makeStatus(false, true),
+					() => {},
+					{
+						fetchFn: async (_input, init) => {
+							wsTts.push(String(init?.body ?? ""));
+							return new Response(new Uint8Array(64), { status: 200 });
+						},
+						now: () => now,
+						headersFn: () => ({}),
+						toolGraceMs: 30,
+						toolCheckInMs: 55,
+					},
+				);
+				wsEngine.toggleRealtime();
+				await new Promise((r) => setTimeout(r, 15));
+				assert.ok(activeRec !== undefined, "Web Speech recognition should start when local STT is unavailable");
+				const firstRec = activeRec!;
+
+				// Start silent search tool AND simulate user speaking interim text via Web Speech
+				wsEngine.handleViewSnapshot({
+					entries: [{ id: 1, model: [] }],
+					docs: {
+						"pi.live": {
+							run: { taskId: 3001, first: 900, turns: 0 },
+							tools: [{ callId: "ws-s1", name: "search_web", status: "running" }],
+						},
+					},
+				});
+				firstRec.onresult?.({
+					results: { length: 1, 0: { isFinal: false, 0: { transcript: "Khoan tìm thêm" } } },
+				});
+				assert.equal(wsEngine.phase, "hearing");
+				await new Promise((r) => setTimeout(r, 50));
+				assert.equal(wsTts.length, 0, "tool narrator must yield while Web Speech interim utterance is active");
+				assert.equal(firstRec.aborted, false, "tool narrator must NOT abort active Web Speech recognition");
+
+				// Empty onend clears stale interim caption, exits phase="hearing", and re-arms tool narrator
+				firstRec.onend?.();
+				assert.equal(wsEngine.caption, "", "empty Web Speech onend must clear stale interim caption");
+				assert.equal(wsEngine.phase, "working", "empty Web Speech onend must restore working phase");
+				await new Promise((r) => setTimeout(r, 55));
+				assert.equal(wsTts.length, 1, "tool narrator must re-arm cleanly after empty Web Speech onend");
+				for (const src of audio.sources) {
+					if (!src.stopped && src.onended !== null) {
+						src.stopped = true;
+						src.onended();
+					}
+				}
+
+				// 10. Whole-utterance "Dừng lại" while a tool is running MUST suppress tool narration
+				// on the aborted run (no post-stop filler!), while subsequent new runs still narrate normally.
+				wsEngine.handleViewSnapshot({
+					entries: [{ id: 1, model: [] }],
+					docs: {
+						"pi.live": {
+							run: { taskId: 3002, first: 901, turns: 0 },
+							tools: [{ callId: "ws-s2", name: "search_web", status: "running" }],
+						},
+					},
+				});
+				const ttsBeforeStopCmd = wsTts.length;
+				const stopRec = activeRec!;
+				stopRec.onresult?.({
+					results: { length: 1, 0: { isFinal: true, 0: { transcript: "Dừng lại" } } },
+				});
+				stopRec.onend?.();
+				await new Promise((r) => setTimeout(r, 70));
+				assert.equal(wsStops.count, 1, "Stop voice command must call chat.stop()");
+				assert.equal(wsTts.length, ttsBeforeStopCmd, "Stop command must silence tool narrator on the aborted run");
+
+				// Next brand-new run still narrates normally
+				wsEngine.handleViewSnapshot({
+					entries: [{ id: 1, model: [] }],
+					docs: {
+						"pi.live": {
+							run: { taskId: 3003, first: 902, turns: 0 },
+							tools: [{ callId: "ws-s3", name: "search_web", status: "running" }],
+						},
+					},
+				});
+				await new Promise((r) => setTimeout(r, 55));
+				assert.equal(wsTts.length, ttsBeforeStopCmd + 1, "subsequent run after Stop must narrate normally");
+
+				wsEngine.stop();
+			} finally {
+				win.SpeechRecognition = prevRec;
+				win.webkitSpeechRecognition = prevWebkitRec;
+			}
+
+			unreg();
+		} finally {
 			audio.restore();
 		}
 	});

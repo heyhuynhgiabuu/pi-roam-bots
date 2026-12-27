@@ -383,17 +383,36 @@ describe("work.bots Chromium E2E", () => {
 		await page.browser.wait(`(document.querySelector("[data-composer-field]")?.textContent ?? "").includes("Xin chao Jarvis")`);
 		await page.browser.wait(`document.querySelector("[data-voice-below]") === null`);
 
-		// 2. Realtime Orb: activates Orb + switches left Mic to Mute, toggles Mute, and stops cleanly with zero auto-restart
+		// 2. Realtime Orb: activates single minimalist Active Voice Strip + switches left Mic to Mute,
+		// keeps chat unobstructed (zero modal/speed/PTT/diagnostics/device chrome), and stops cleanly via End or Orb
 		await page.browser.click("[data-voice-controls] [data-voice-orb-btn]");
 		await page.browser.wait(`document.querySelector('[data-voice-orb-btn="on"]') !== null`);
+		await page.browser.wait(`document.querySelector('[data-voice-strip]') !== null`);
 		await page.browser.wait(`document.querySelector('[data-voice-mute="off"]') !== null`);
+
+		const clutterCount = await page.browser.evaluate<number>(
+			`document.querySelectorAll('[data-voice-fullstage], [data-voice-speed], [data-voice-ptt-btn], [data-voice-diagnostics], [data-voice-device], [data-voice-expand]').length`,
+		);
+		assert.equal(clutterCount, 0, "minimalist active voice strip must omit modal/speed/PTT/diagnostics/device chrome");
+
 		await page.browser.click('[data-voice-controls] [data-voice-mute="off"]');
 		await page.browser.wait(`document.querySelector('[data-voice-mute="on"]') !== null`);
-		await page.browser.click('[data-voice-controls] [data-voice-orb-btn="on"]');
+		await page.browser.wait(`(document.querySelector('[data-voice-strip] [data-voice-caption]')?.textContent ?? "").includes("Mic muted")`);
+
+		// Dedicated red End button in Active Voice Strip stops cleanly with zero auto-restart
+		await page.browser.click('[data-voice-strip] [data-voice-end]');
 		await page.browser.wait(`document.querySelector('[data-voice-orb-btn="off"]') !== null`);
+		await page.browser.wait(`document.querySelector('[data-voice-strip]') === null`);
 		const countAfterStop = await page.browser.evaluate<number>(`window.__mockRecCount`);
 		await new Promise((r) => setTimeout(r, 350));
 		const countLater = await page.browser.evaluate<number>(`window.__mockRecCount`);
 		assert.equal(countLater, countAfterStop, "stopping Realtime Voice must never auto-restart listening");
+
+		// Clicking active Orb stops symmetrically in 1 tap (Option B)
+		await page.browser.click('[data-voice-controls] [data-voice-orb-btn="off"]');
+		await page.browser.wait(`document.querySelector('[data-voice-orb-btn="on"]') !== null`);
+		await page.browser.click('[data-voice-controls] [data-voice-orb-btn="on"]');
+		await page.browser.wait(`document.querySelector('[data-voice-orb-btn="off"]') !== null`);
+		await page.browser.wait(`document.querySelector('[data-voice-strip]') === null`);
 	});
 });

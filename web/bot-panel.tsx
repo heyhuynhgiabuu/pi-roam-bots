@@ -36,12 +36,12 @@ import {
 	MAX_INLINE_MEMORY_BYTES,
 } from "../contract.ts";
 import { messages } from "../messages.ts";
-import { deriveSttEngineLabel } from "../voice-helpers.ts";
 import { AvatarPicker } from "./avatar-picker.tsx";
 import { BotMascot } from "./bot-mascot.tsx";
 import type { BotItem } from "./bots-data.ts";
 import styles from "./bots.module.css";
 import type { AudioInputDevice, VoicePreferences, VoiceStatus } from "./voice-prefs.ts";
+import { VoicePreferencesFields } from "./voice-settings.tsx";
 
 const PROFILE_READ = ["shape", "color", "expression", "role", "pinned"] as const;
 const INST_READ = ["text"] as const;
@@ -384,69 +384,13 @@ export function BotPanel({
 
 			{tab === "voice" && (
 				<div className={styles.panelSection} data-bots-voice-settings="">
-					<div className={styles.voiceSettingRow}>
-						<div className={styles.voiceSettingInfo}>
-							<span className={styles.fieldLabel}>{t("voiceSelectLabel")}</span>
-							<Text className={styles.panelHint}>
-								{voicePrefs.voiceId || voiceStatus?.tts.defaultVoice || "Browser"}
-							</Text>
-						</div>
-						<Button density="compact" hierarchy="secondary" onClick={onOpenVoicePicker}>
-							{t("voiceChange")}
-						</Button>
-					</div>
-
-					<label className={styles.field}>
-						<span className={styles.fieldLabel}>{t("voiceMicDevice")}</span>
-						<select
-							className={styles.select}
-							onChange={(e) => onUpdateVoicePrefs({ micDeviceId: e.target.value })}
-							value={voicePrefs.micDeviceId}
-						>
-							<option value="">{t("voiceSystemDefault")}</option>
-							{audioInputs.map((dev) => (
-								<option key={dev.deviceId} value={dev.deviceId}>
-									{dev.label}
-								</option>
-							))}
-						</select>
-					</label>
-
-					<label className={styles.field}>
-						<div className={styles.memoryHead}>
-							<span className={styles.fieldLabel}>{t("voiceVolume")}</span>
-							<span className={styles.memoryMeter}>{`${Math.round(voicePrefs.volume * 100)}%`}</span>
-						</div>
-						<input
-							className={styles.volumeSlider}
-							max={100}
-							min={0}
-							onChange={(e) => onUpdateVoicePrefs({ volume: Number(e.target.value) / 100 })}
-							step={5}
-							type="range"
-							value={Math.round(voicePrefs.volume * 100)}
-						/>
-					</label>
-
-					<div className={styles.voiceLangRow}>
-						{(["vi-VN", "en-US"] as const).map((code) => (
-							<button
-								aria-pressed={voicePrefs.lang === code}
-								className={voicePrefs.lang === code ? styles.pickerChipActive : styles.pickerChip}
-								key={code}
-								onClick={() => onUpdateVoicePrefs({ lang: code })}
-								type="button"
-							>
-								{code === "vi-VN" ? "Tiếng Việt" : "English"}
-							</button>
-						))}
-					</div>
-
-					<Text className={styles.panelHint}>
-						{voiceStatus === undefined
-							? t("voicePrivacyNote")
-							: `TTS: ${voiceStatus.tts.available ? (voiceStatus.tts.provider === "vieneu" ? "VieNeu-TTS" : "Local TTS") : "Browser"} · Mic: ${deriveSttEngineLabel(voiceStatus.stt.model, voiceStatus.stt.available)}`}
-					</Text>
+					<VoicePreferencesFields
+						devices={audioInputs}
+						onOpenPicker={onOpenVoicePicker}
+						onUpdate={onUpdateVoicePrefs}
+						prefs={voicePrefs}
+						status={voiceStatus}
+					/>
 				</div>
 			)}
 

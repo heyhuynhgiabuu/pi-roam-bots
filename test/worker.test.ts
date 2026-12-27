@@ -57,9 +57,12 @@ describe("worker VoiceMode & VOICE_PROMPT", () => {
 		assert.equal(hostA.section("1"), undefined);
 	});
 
-	it("formats English prompt concisely and appends spoken language directive for non-English tags", () => {
+	it("formats English prompt concisely, handles auto bilingual mode, and appends spoken language directive for non-English tags", () => {
 		assert.equal(formatVoicePrompt(undefined), VOICE_PROMPT);
 		assert.equal(formatVoicePrompt("en-US"), VOICE_PROMPT);
+		const autoPrompt = formatVoicePrompt("auto");
+		assert.ok(autoPrompt.includes(VOICE_PROMPT));
+		assert.ok(autoPrompt.includes("Match the language"));
 		const vi = formatVoicePrompt("vi-VN");
 		assert.ok(vi.includes("Speak Vietnamese"));
 	});
@@ -95,12 +98,12 @@ describe("worker VoiceMode & VOICE_PROMPT", () => {
 				assert.equal(await until(read.on, (v) => v === false, within("viewer initial on", ctx)), false);
 			});
 
-			// 3. Owner gets send tick, turns VoiceMode ON, and dropping the Chord hold resets on -> false
+			// 3. Owner gets send tick, turns VoiceMode ON (including "auto"), and dropping the Chord hold resets on -> false
 			await as(owner, async (ctx) => {
 				const obj = await ctx.get(VoiceMode, params);
 				const send = withTicks(obj, "send");
 				assert.ok(send !== undefined, "owner should get send tick");
-				await send.set({ on: true, language: "vi-VN" }, ctx);
+				await send.set({ on: true, language: "auto" }, ctx);
 				assert.equal(await until(send.on, (v) => v === true, within("owner set on", ctx)), true);
 			});
 
