@@ -24,6 +24,7 @@ import { AUTOMATIONS, type BotsRouteValue, HOME, REPORTS, SETTINGS, WORK } from 
 
 export type SidebarProps = {
 	readonly data: BotsData;
+	readonly developerMode: boolean;
 	readonly activeSession: SessionId | undefined;
 	readonly activeRoute: BotsRouteValue["kind"];
 	readonly collapsed: boolean;
@@ -42,6 +43,7 @@ function BotSidebarRow({
 	bot,
 	active,
 	menuOpen,
+	showSpaceBadge,
 	onToggleMenu,
 	onOpen,
 	onOpenPanel,
@@ -53,6 +55,7 @@ function BotSidebarRow({
 	readonly bot: BotItem;
 	readonly active: boolean;
 	readonly menuOpen: boolean;
+	readonly showSpaceBadge: boolean;
 	readonly onToggleMenu: () => void;
 	readonly onOpen: () => void;
 	readonly onOpenPanel: () => void;
@@ -64,6 +67,9 @@ function BotSidebarRow({
 	const { t } = useMessages(messages);
 	const [hovered, setHovered] = useState(false);
 	const [confirmDelete, setConfirmDelete] = useState(false);
+
+	const subtitle =
+		showSpaceBadge && bot.spaceName.length > 0 ? `${bot.spaceName} · ${bot.status.subtitle}` : bot.status.subtitle;
 
 	return (
 		<div
@@ -95,7 +101,7 @@ function BotSidebarRow({
 					</span>
 					<span className={styles.botRowBody}>
 						<span className={styles.botRowName}>{bot.name}</span>
-						<span className={styles.botRowSub}>{bot.status.subtitle}</span>
+						<span className={styles.botRowSub}>{subtitle}</span>
 					</span>
 				</button>
 
@@ -201,6 +207,7 @@ function OtherChatRow({
 
 export function BotsSidebar({
 	data,
+	developerMode,
 	activeSession,
 	activeRoute,
 	collapsed,
@@ -243,23 +250,34 @@ export function BotsSidebar({
 
 	const visibleOthers = showAllOthers ? data.otherChats : data.otherChats.slice(0, 10);
 	const workCount = data.inbox.totalCount;
-	const workLabel = data.inbox.overflow ? `${workCount}+` : workCount > 0 ? `${workCount} for you` : undefined;
+	const workLabel = data.inbox.overflow ? `${workCount}+` : workCount > 0 ? `${workCount}` : undefined;
 	const autoCount = data.automations.length;
 	const unreadReports = data.bots.filter((b) => b.status.kind === "unread").length;
+
+	// Show space name badge only when bots span more than one space (e.g., My Space + Family Space).
+	const distinctSpaces = new Set(data.bots.map((b) => b.spaceName)).size;
+	const showSpaceBadge = distinctSpaces > 1;
+
+	const canCreateBot = data.writableSpaces.length > 0;
+	const showWorkNav = developerMode || workCount > 0;
+	const showAutomationsNav = data.automationsAvailable && (developerMode || autoCount > 0);
+	const showOtherChats = developerMode && data.otherChats.length > 0;
 
 	if (collapsed) {
 		return (
 			<aside aria-label={t("bots")} className={styles.railCollapsed}>
 				<div className={styles.railCollapsedTop}>
-					<button
-						aria-label={t("newBot")}
-						className={styles.iconBtn}
-						onClick={onNewBot}
-						title={t("newBot")}
-						type="button"
-					>
-						<AddIcon />
-					</button>
+					{canCreateBot && (
+						<button
+							aria-label={t("newBot")}
+							className={styles.iconBtn}
+							onClick={onNewBot}
+							title={t("newBot")}
+							type="button"
+						>
+							<AddIcon />
+						</button>
+					)}
 					{data.bots.slice(0, 8).map((bot) => (
 						<button
 							aria-current={activeSession === bot.session ? "page" : undefined}
@@ -275,15 +293,17 @@ export function BotsSidebar({
 					))}
 				</div>
 				<div className={styles.railCollapsedFoot}>
-					<button
-						aria-label={t("work")}
-						className={styles.iconBtn}
-						onClick={() => onNavigateRoute(WORK)}
-						title={t("work")}
-						type="button"
-					>
-						<InboxIcon />
-					</button>
+					{showWorkNav && (
+						<button
+							aria-label={t("work")}
+							className={styles.iconBtn}
+							onClick={() => onNavigateRoute(WORK)}
+							title={t("work")}
+							type="button"
+						>
+							<InboxIcon />
+						</button>
+					)}
 					<button
 						aria-label={t("expandSidebar")}
 						className={styles.iconBtn}
@@ -303,15 +323,17 @@ export function BotsSidebar({
 			<div className={styles.sidebarScroll}>
 				<div className={styles.sectionHeader}>
 					<span className={styles.sectionTitle}>{t("bots")}</span>
-					<button
-						aria-label={t("newBot")}
-						className={styles.iconBtn}
-						onClick={onNewBot}
-						title={t("newBot")}
-						type="button"
-					>
-						<AddIcon />
-					</button>
+					{canCreateBot && (
+						<button
+							aria-label={t("newBot")}
+							className={styles.iconBtn}
+							onClick={onNewBot}
+							title={t("newBot")}
+							type="button"
+						>
+							<AddIcon />
+						</button>
+					)}
 				</div>
 
 				<div className={styles.botList}>
@@ -348,6 +370,7 @@ export function BotsSidebar({
 								setOpenMenuSession(undefined);
 								void onTogglePin(bot);
 							}}
+							showSpaceBadge={showSpaceBadge}
 						/>
 					))}
 				</div>
@@ -365,23 +388,27 @@ export function BotsSidebar({
 							<DescriptionIcon />
 						</span>
 						<span className={styles.navLabel}>{t("reports")}</span>
-						{unreadReports > 0 && <span className={styles.navBadgeNeutral}>{unreadReports} new</span>}
+						{unreadReports > 0 && <span className={styles.navBadgeNeutral}>{unreadReports}</span>}
 					</button>
 
-					<button
-						aria-current={activeSession === undefined && activeRoute === "work" ? "page" : undefined}
-						className={activeSession === undefined && activeRoute === "work" ? styles.navRowActive : styles.navRow}
-						onClick={() => onNavigateRoute(WORK)}
-						type="button"
-					>
-						<span className={styles.navIcon}>
-							<CheckIcon />
-						</span>
-						<span className={styles.navLabel}>{t("work")}</span>
-						{workLabel !== undefined && <span className={styles.navBadgeBlue}>{workLabel}</span>}
-					</button>
+					{showWorkNav && (
+						<button
+							aria-current={activeSession === undefined && activeRoute === "work" ? "page" : undefined}
+							className={
+								activeSession === undefined && activeRoute === "work" ? styles.navRowActive : styles.navRow
+							}
+							onClick={() => onNavigateRoute(WORK)}
+							type="button"
+						>
+							<span className={styles.navIcon}>
+								<CheckIcon />
+							</span>
+							<span className={styles.navLabel}>{t("work")}</span>
+							{workLabel !== undefined && <span className={styles.navBadgeBlue}>{workLabel}</span>}
+						</button>
+					)}
 
-					{data.automationsAvailable && (
+					{showAutomationsNav && (
 						<button
 							aria-current={activeSession === undefined && activeRoute === "automations" ? "page" : undefined}
 							className={
@@ -401,7 +428,7 @@ export function BotsSidebar({
 					)}
 				</nav>
 
-				{data.otherChats.length > 0 && (
+				{showOtherChats && (
 					<div className={styles.otherSection}>
 						<div className={styles.sectionHeader}>
 							<span className={styles.sectionTitle}>{t("otherChats")}</span>
@@ -465,36 +492,42 @@ export function BotsSidebar({
 					</button>
 				</div>
 				<div className={styles.footGroup}>
-					<button
-						aria-label={t("work")}
-						className={styles.iconBtn}
-						onClick={() => onNavigateRoute(WORK)}
-						title={t("work")}
-						type="button"
-					>
-						<InboxIcon />
-					</button>
-					<a
-						aria-label={t("switchToCoding")}
-						className={styles.iconBtn}
-						href={homePath([], CodingApp)}
-						onClick={(event) => {
-							event.preventDefault();
-							navigate(homePath([], CodingApp));
-						}}
-						title={t("switchToCoding")}
-					>
-						<CodeIcon />
-					</a>
-					<button
-						aria-label={t("settings")}
-						className={styles.iconBtn}
-						onClick={() => onNavigateRoute(SETTINGS)}
-						title={t("settings")}
-						type="button"
-					>
-						<SettingsIcon />
-					</button>
+					{showWorkNav && (
+						<button
+							aria-label={t("work")}
+							className={styles.iconBtn}
+							onClick={() => onNavigateRoute(WORK)}
+							title={t("work")}
+							type="button"
+						>
+							<InboxIcon />
+						</button>
+					)}
+					{developerMode && (
+						<a
+							aria-label={t("switchToCoding")}
+							className={styles.iconBtn}
+							href={homePath([], CodingApp)}
+							onClick={(event) => {
+								event.preventDefault();
+								navigate(homePath([], CodingApp));
+							}}
+							title={t("switchToCoding")}
+						>
+							<CodeIcon />
+						</a>
+					)}
+					{data.firstAccessibleWorkspace !== undefined && (
+						<button
+							aria-label={t("settings")}
+							className={styles.iconBtn}
+							onClick={() => onNavigateRoute(SETTINGS)}
+							title={t("settings")}
+							type="button"
+						>
+							<SettingsIcon />
+						</button>
+					)}
 				</div>
 			</div>
 		</aside>

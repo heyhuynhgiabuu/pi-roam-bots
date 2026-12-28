@@ -8,6 +8,7 @@ import {
 	BACKGROUND_CONTEXT as context,
 	type Ctx,
 	idOf,
+	MyMarks,
 	PI_WORKSPACE,
 	type PiRoamPrincipal,
 	SelectionList,
@@ -16,8 +17,9 @@ import {
 	Workspace,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
-import { InstructionsKind } from "@earendil-works/pi-roam/v1/prompt";
-import { Things } from "@earendil-works/pi-roam/v1/server";
+import { Project } from "@earendil-works/pi-roam/v1/coding";
+import { AgentsFilesKind, InstructionsKind, SkillsKind } from "@earendil-works/pi-roam/v1/prompt";
+import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
 import {
 	owner as machineOwner,
 	type PagePerson,
@@ -26,7 +28,18 @@ import {
 	testServer,
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
-import { AllBots, BotCreator, BotMemory, BotProfileKind, BotsApp, MAX_MEMORY_BYTES } from "../contract.ts";
+import {
+	AllBots,
+	BotCreator,
+	BotMemory,
+	BotMemoryNotes,
+	BotPinned,
+	BotProfileKind,
+	BotsApp,
+	BotVoice,
+	MAX_MEMORY_BYTES,
+	PersonMemoryNotes,
+} from "../contract.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const BOTS_BASE = process.env.PI_ROAM_BOTS_DIR ?? join(homedir(), "pi-scratch", "bots");
@@ -416,6 +429,248 @@ describe("work.bots server", () => {
 			);
 		} finally {
 			for (const dir of [deniedFolder, ownerFolder]) {
+				if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it("supports real owner-created multi-user Spaces, clean brain duplication, tri-state BotPinned, validated BotVoice, bounded forget, and fail-closed personal memory privacy", async () => {
+		server = await testServer({ plugins: [ROOT] }, context);
+		const owner = await machineOwner(server, context);
+		const pi = await server.host.root(async (ctx) => (await ctx.get(Things, {})).pi({}, ctx), context);
+
+		// Create BOTH Spaces the real UI way (by: owner.person):
+		// - `Vợ`: owner creates private Space, invites Wife as Admin, then clicks "Use inherited" (unsetRole) for himself.
+		// - `Gia đình`: owner creates private Space and KEEPS himself as an explicit member alongside Wife.
+		const wifeSpace = await server.host.root(async (ctx) => {
+			const things = await ctx.get(Things, {});
+			const made = await makeWorkspace(
+				things,
+				Project,
+				{
+					workspace: pi,
+					name: "Vợ",
+					input: { folder: "/tmp", private: true },
+					by: { kind: "person", person: owner.person },
+				},
+				ctx,
+			);
+			return made.workspace;
+		}, context);
+
+		const familySpace = await server.host.root(async (ctx) => {
+			const things = await ctx.get(Things, {});
+			const made = await makeWorkspace(
+				things,
+				Project,
+				{
+					workspace: pi,
+					name: "Gia đình",
+					input: { folder: "/tmp", private: true },
+					by: { kind: "person", person: owner.person },
+				},
+				ctx,
+			);
+			return made.workspace;
+		}, context);
+
+		const wife = await invitedPerson(server, { name: "Vợ", in: [wifeSpace, familySpace], role: "admin" }, context);
+		const husbandBotName = `Husband Private ${Date.now()}`;
+		const husbandFolder = join(BOTS_BASE, husbandBotName.toLowerCase().replace(/[^a-z0-9]+/g, "-"));
+		const husbandDupFolder = join(BOTS_BASE, `${husbandBotName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-copy`);
+
+		try {
+			// Husband creates a consumer bot in Pi root with isolateBrain=true -> duplicating it must preserve isolateBrain=true
+			// even though Pi root has an ancestor AgentsFilesKind with serverGlobal=true!
+			const husbandBot = await as(owner, async (ctx) => {
+				const creator = await ctx.get(BotCreator, {});
+				return creator.createBot({ name: husbandBotName, role: "Dev ops", isolateBrain: true }, ctx);
+			});
+			const husbandDup = await as(owner, async (ctx) => {
+				const creator = await ctx.get(BotCreator, {});
+				return creator.duplicateBot({ session: husbandBot.session }, ctx);
+			});
+			await as(owner, async (ctx) => {
+				const afList = await ctx.get(ThingsList, { workspace: husbandDup.session, kind: AgentsFilesKind.name, from: "" });
+				const afRows = await until(afList.list, (l) => l.rows.some((r) => r.from === null), within("dup agentsFiles", ctx));
+				const ownAf = afRows.rows.findLast((r) => r.from === null)!;
+				const af = await ctx.get(AgentsFilesKind.contract, {
+					workspace: husbandDup.session,
+					thing: idOf(AgentsFilesKind, ownAf)!,
+				});
+				const read = withTicks(af, "read")!;
+				assert.equal(await until(read.serverGlobal, (v) => v === false, within("dup serverGlobal", ctx)), false);
+			});
+
+			// Wife creates a bot inside Vợ BEFORE owner removes his explicit maker row -> MUST fail closed (isShared=true)
+			const wifeBot = await as(wife, async (ctx) => {
+				const creator = await ctx.get(BotCreator, {});
+				return creator.createBot(
+					{
+						name: "Bếp Nhà",
+						role: "Thực đơn gia đình",
+						targetWorkspace: wifeSpace,
+						isolateBrain: true,
+						voiceId: "NgocHuyen",
+					},
+					ctx,
+				);
+			});
+
+			// Personal profile notes (including byte cap check and secret guard)
+			await as(wife, async (ctx) => {
+				const pm = await ctx.get(PersonMemoryNotes, {});
+				await pm.add({ text: "Vợ ở Quận 7, không ăn cay" }, ctx);
+				await assert.rejects(
+					() => pm.add({ text: "mật khẩu ngân hàng là secret987654" }, ctx),
+					/secret|password/i,
+				);
+				await assert.rejects(() => pm.add({ text: "PIN: 4321" }, ctx), /secret|pin/i);
+			});
+			await as(owner, async (ctx) => {
+				const pm = await ctx.get(PersonMemoryNotes, {});
+				await pm.add({ text: "Chồng uống cà phê đen không đường" }, ctx);
+			});
+
+			await as(wife, async (ctx) => {
+				const bm = await ctx.get(BotMemoryNotes, { session: wifeBot.session });
+				const beforeUnset = await bm.promptBundle({}, ctx);
+				assert.equal(
+					beforeUnset.isShared,
+					true,
+					"while Owner still has explicit maker row on Vợ, privacy must fail closed (isShared=true)",
+				);
+				assert.equal(beforeUnset.personalNotes.length, 0);
+			});
+
+			// Owner clicks "Use inherited" (unsetRole) on Vợ so Vợ is Wife's dedicated private Space
+			await as(owner, async (ctx) => {
+				const ws = await ctx.get(Workspace, { workspace: wifeSpace });
+				const share = withTicks(ws, "share")!;
+				await share.unsetRole({ party: { kind: "person", person: owner.person } }, ctx);
+			});
+
+			// Now Wife's bot in Vợ is private to Wife, AND Owner calling promptBundle() over RPC still receives ZERO personalNotes!
+			await as(wife, async (ctx) => {
+				const bm = await ctx.get(BotMemoryNotes, { session: wifeBot.session });
+				await assert.rejects(
+					() => bm.add({ text: "api_key: prod_1234_5678_90ab" }, ctx),
+					/secret|key|token/i,
+				);
+				const n1 = await bm.add({ text: "Bé Bông 4 tuổi thích cá hồi" }, ctx);
+				await bm.add({ text: "Bé Bông không uống sữa lạnh" }, ctx);
+
+				// Bounded forget: <3 chars refused; multi-match returns ambiguous list WITHOUT deleting anything!
+				await assert.rejects(() => bm.forget({ match: "Bé" }, ctx), /at least 3|min/i);
+				const multi = await bm.forget({ match: "Bé Bông" }, ctx);
+				assert.equal(multi.removed, 0, "multi-match forget must NOT wipe multiple notes");
+				assert.equal(multi.ambiguous?.length, 2);
+
+				// Exact id deletes strictly 1 note
+				const exact = await bm.forget({ id: n1.id }, ctx);
+				assert.equal(exact.removed, 1);
+
+				const bundle = await bm.promptBundle({}, ctx);
+				assert.equal(bundle.isShared, false, "after Owner unsetRole on Vợ, Wife's bot is single-person private");
+				assert.equal(bundle.botNotes.length, 1);
+				assert.equal(bundle.personalNotes.length, 1, "Wife reading own private bot gets Wife's personal profile");
+				assert.equal(bundle.personalNotes[0]!.text, "Vợ ở Quận 7, không ăn cay");
+			});
+
+			// Cross-person RPC privacy test: Owner calling promptBundle() on Wife's private bot MUST NOT read Wife's personalNotes!
+			await as(owner, async (ctx) => {
+				const bm = await ctx.get(BotMemoryNotes, { session: wifeBot.session });
+				const bundle = await bm.promptBundle({}, ctx);
+				assert.equal(bundle.personalNotes.length, 0, "Owner must NEVER exfiltrate Wife's personalNotes via promptBundle()");
+			});
+
+			// Cross-device BotVoice sync + unsafe voice validation
+			await as(wife, async (ctx) => {
+				const voice = await ctx.get(BotVoice, { session: wifeBot.session });
+				assert.equal(await until(voice.voiceId, (v) => v === "NgocHuyen", within("initial voice", ctx)), "NgocHuyen");
+				assert.equal(await until(voice.canEdit, (v) => v === true, within("voice canEdit", ctx)), true);
+				await assert.rejects(() => voice.set({ voiceId: "../bad voice!" }, ctx), /invalid voice/i);
+				await voice.set({ voiceId: "Vinh" }, ctx);
+				assert.equal(await until(voice.voiceId, (v) => v === "Vinh", within("updated voice", ctx)), "Vinh");
+			});
+
+			// Wife creates a legacy-pinned shared bot in Gia đình -> tri-state BotPinned allows independent unpin without mutating profile!
+			const familyBot = await as(wife, async (ctx) => {
+				const creator = await ctx.get(BotCreator, {});
+				return creator.createBot({ name: "Trợ Lý Gia Đình", targetWorkspace: familySpace, pinned: true }, ctx);
+			});
+
+			await as(wife, async (ctx) => {
+				const marks = await ctx.get(MyMarks, {});
+				await marks.set(
+					{ workspace: familyBot.session, row: familyBot.profile, mark: BotPinned.name, value: -1 },
+					ctx,
+				);
+				const list = await ctx.get(SelectionList, {
+					selection: AllBots.name,
+					workspace: familySpace,
+					screen: "test-wife-unpin",
+				});
+				const rows = await until(
+					list.list,
+					(r) => r.rows.some((row) => row.row === familyBot.profile && row.marks[BotPinned.name] === -1),
+					within("wife sees unpin override", ctx),
+				);
+				assert.ok(rows.rows.some((row) => row.row === familyBot.profile && row.marks[BotPinned.name] === -1));
+			});
+			await as(owner, async (ctx) => {
+				const list = await ctx.get(SelectionList, {
+					selection: AllBots.name,
+					workspace: familySpace,
+					screen: "test-owner-still-pinned",
+				});
+				const rows = await until(
+					list.list,
+					(r) => r.rows.some((row) => row.row === familyBot.profile),
+					within("owner sees familyBot", ctx),
+				);
+				const row = rows.rows.find((r) => r.row === familyBot.profile)!;
+				assert.equal(row.summary?.pinned, 1, "legacy pinned stays 1 for Owner");
+				assert.notEqual(row.marks[BotPinned.name], -1, "Wife's unpin must NOT affect Owner");
+			});
+
+			// Shared Family bot MUST NEVER inject either spouse's personal profile!
+			await as(wife, async (ctx) => {
+				const bm = await ctx.get(BotMemoryNotes, { session: familyBot.session });
+				await bm.add({ text: "Cuối tuần đi Đà Lạt" }, ctx);
+				const bundle = await bm.promptBundle({}, ctx);
+				assert.equal(bundle.isShared, true, "Gia đình bot must be detected as shared");
+				assert.equal(bundle.personalNotes.length, 0, "Shared bot must NEVER inject personal profile notes");
+			});
+
+			// Duplicating Wife's bot stays in Vợ, copies voice + clean brain, and deleting it purges orphaned SQLite memories!
+			const dup = await as(wife, async (ctx) => {
+				const creator = await ctx.get(BotCreator, {});
+				return creator.duplicateBot({ session: wifeBot.session, name: "Bếp Nhà 2" }, ctx);
+			});
+			await as(wife, async (ctx) => {
+				const bm = await ctx.get(BotMemoryNotes, { session: dup.session });
+				await bm.add({ text: "Temp note before delete" }, ctx);
+				const voice = await ctx.get(BotVoice, { session: dup.session });
+				assert.equal(await until(voice.voiceId, (v) => v === "Vinh", within("copied voice", ctx)), "Vinh");
+
+				const parentWs = await ctx.get(Workspace, { workspace: wifeSpace });
+				const move = withTicks(parentWs, "move")!;
+				await move.removeWorkspace({ workspace: dup.session }, ctx);
+			});
+
+			// Verify BotMeta & BotMemories were purged cleanly when dup was deleted
+			const remainingDupNotes = await server.host.root(async (ctx) => {
+				const { BotProfileStore } = await import("../store.ts");
+				const store = await ctx.get(BotProfileStore, {});
+				const mems = await store.botMemories.bySession.page({ session: dup.session }, 10, ctx);
+				const meta = await store.meta.one.page({ session: dup.session }, 1, ctx);
+				return { mems: mems.items.length, meta: meta.items.length };
+			}, context);
+			assert.equal(remainingDupNotes.mems, 0, "deleted bot's memories must be purged from SQLite");
+			assert.equal(remainingDupNotes.meta, 0, "deleted bot's meta must be purged from SQLite");
+		} finally {
+			for (const dir of [husbandFolder, husbandDupFolder]) {
 				if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
 			}
 		}

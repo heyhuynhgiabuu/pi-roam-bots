@@ -1,16 +1,24 @@
 # Bots
 
-A standalone Pi Roam app (`work.bots.app`) delivering a personal & work Bots experience with animated Bloub SVG mascots (`@meowsora/bloub-core`) and composer-native Realtime Voice Mode.
+A standalone Pi Roam app (`work.bots.app`) delivering a consumer-friendly multi-user Bots experience with animated Bloub SVG mascots (`@meowsora/bloub-core`), structured memory, private personal profiles, and composer-native Realtime Voice Mode.
 
 ## Features
 
-- **Bot = `SessionWorkspace` + `BotProfileKind` thing** — zero custom workspace kinds, 100% reversible in `Coding`.
-- **Zero agent tools** (`work.safety` unaffected); lightweight `worker.ts` serves `VoiceMode` (`{ linger: false }`) to inject spoken-style prompt instructions only while Realtime Voice runs.
+- **Bot = `SessionWorkspace` + `BotProfileKind` thing** — zero custom workspace kinds, 100% compatible with `Coding`.
+- **Multi-user Spaces & Consumer Mode:**
+  - Automatically discovers accessible Spaces (`useRolePlaces`) and directly-shared bots; Archive/Delete/Create/Duplicate act on each bot's owning Space.
+  - Consumer Mode automatically hides developer chrome (`Other chats`, `Coding` switcher, machine/folder picker, `StartComposer`) for non-root household members, with full **Vietnamese (`vi`)** and **English (`en`)** translations.
+  - Per-person tri-state pinning (`BotPinned`) and cross-device synced bot voice (`BotVoice`).
+  - Clean brain isolation (`isolateBrain`) suppresses developer `AGENTS.md`, skills, and templates on consumer bots.
+- **Structured Bot Memory & Fail-Closed Personal Profile:**
+  - SQLite-backed `bot-memories` (up to 50 notes / 240 chars / optional `until` expiry, secret-guarded, bounded `forget`) exposed via `scope: "main"` direct worker tools (`work__bots__tools__remember`, `work__bots__tools__forget`) strictly on Bot sessions.
+  - Per-person private notes in **Settings → My profile** (`person-memories`) injected only into single-person private bots (`inspectSessionPrivacy` fails closed on shared Spaces and RPC reads).
+- **Muse AI-Inspired Bot Experience:**
+  - 6 ready-made Vietnamese life templates (*Bếp Nhà*, *Trợ Lý Gia Đình*, *Du Lịch & Ăn Chơi*, *Tiếng Anh Giao Tiếp*, *Viết Lách & Caption*, *Sức Khỏe & Thói Quen*) plus *Jarvis* and *Scout*.
+  - Empty-session Welcome Card with animated Bloub mascot and 3 tappable starter chips.
+  - 3-tab Bot Panel (**Identity** with native `<ModelPicker />`, **Memory** chips with 1-tap delete, and **Share & More** with native `<ManageDialog />`).
 - **Minimalist Composer-Native Voice (`composerPart`):**
-  - **Idle:** compact `[Dictate]` + `[Realtime Orb]` beside Send (`↑`).
-  - **Active Realtime:** chat stays completely unobstructed with one calm status bar below the composer (live status/caption, **Stop speaking** while reading, and **End**).
-  - **Automatic Under the Hood:** B1-hybrid barge-in (instant headset hard-cut + speaker echo rejection & duck-confirm), live research/tool progress narration (`pi.live.tools` & `nestedTools`), early first-clause TTS streaming, subtle earcons, Smart Bilingual (`Auto VI + EN`), and live Bloub mascot sync.
-- **Safe `ThisDevice` folder:** defaults to `~/pi-scratch/bots/<slug>`.
+  - Compact `[Dictate]` + `[Realtime Orb]` beside Send (`↑`), B1-hybrid barge-in, live tool progress narration, early first-clause TTS streaming, Smart Bilingual (`Auto VI + EN`), and live Bloub mascot sync.
 
 ## Local Voice Setup (Optional)
 
@@ -35,7 +43,6 @@ Without local daemons, Voice Mode automatically falls back to browser Web Speech
 - Only loopback HTTP origins (`127.0.0.1`, `localhost`, `::1`) are allowed (enforced in `voice-server.ts`).
 - `provider: "vieneu"` supports streaming `pcm_s16le` as well as `audio/mpeg` (e.g. dual-engine VieNeu + Edge Neural TTS). `provider: "openai"` requests `mp3`.
 - Verify health: `curl http://127.0.0.1:18420/health && curl http://127.0.0.1:18421/health`.
-- Configure Voice, Language (`Auto / Tiếng Việt / English`), Microphone, and Volume in **Settings → Voice** or the **Bot Panel → Voice** tab.
 
 ## Develop & Test
 

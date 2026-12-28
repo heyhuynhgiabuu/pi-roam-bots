@@ -1,5 +1,11 @@
 import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
-import { appView, AutoAwesomeIcon, thingPage, type ThingSettingsProps } from "@earendil-works/pi-roam/v1/web";
+import {
+	appView,
+	AutoAwesomeIcon,
+	PersonIcon,
+	thingPage,
+	type ThingSettingsProps,
+} from "@earendil-works/pi-roam/v1/web";
 import { homePart } from "@earendil-works/pi-roam/v1/web/home";
 import { preferenceSection } from "@earendil-works/pi-roam/v1/web/preferences";
 import { composerPart } from "@earendil-works/pi-roam/v1/web/transcript";
@@ -12,6 +18,7 @@ import { BotMascot } from "./web/bot-mascot.tsx";
 import styles from "./web/bots.module.css";
 import { ComposerVoiceControls, ComposerVoiceStatus } from "./web/composer-voice.tsx";
 import { BotsTile } from "./web/home-tile.tsx";
+import { ProfileSettingsSection } from "./web/profile-settings.tsx";
 import { botsRoute, SETTINGS } from "./web/route.ts";
 import { MicGlyph } from "./web/voice-icons.tsx";
 import { VoiceSettingsSection } from "./web/voice-settings.tsx";
@@ -58,6 +65,12 @@ export default defineFacet((_host, self) => {
 		slot: "below",
 		part: botsPlugin.id("voice-status"),
 		component: ComposerVoiceStatus,
+	});
+	preferenceSection(self, {
+		name: "profile",
+		title: messages.message("profileSectionTitle"),
+		icon: PersonIcon,
+		component: ProfileSettingsSection,
 	});
 	preferenceSection(self, {
 		name: "voice",

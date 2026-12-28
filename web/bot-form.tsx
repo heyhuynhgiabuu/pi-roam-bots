@@ -1,8 +1,10 @@
 import { Button, Input, Text, TextArea } from "@earendil-works/elanor-react";
 import type { SessionId, WorkspaceId } from "@earendil-works/pi-roam/v1";
 import type { MachineId } from "@earendil-works/pi-roam/v1/environments";
+import type { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
 import { ErrorLine, SheetFrame, useAction, useHeld, useMessages } from "@earendil-works/pi-roam/v1/web";
 import { useMachines } from "@earendil-works/pi-roam/v1/web/environments";
+import { ModelPicker, useSessionModels } from "@earendil-works/pi-roam/v1/web/providers";
 import type { ExpressionId, ShapeId } from "@meowsora/bloub-core";
 import { useState } from "react";
 import { DEFAULT_BOT_COLOR, DEFAULT_BOT_EXPRESSION, DEFAULT_BOT_SHAPE } from "../bot-status.ts";
@@ -11,19 +13,24 @@ import { BotCreator } from "../contract.ts";
 import { messages } from "../messages.ts";
 import { AvatarPicker } from "./avatar-picker.tsx";
 import { BotMascot } from "./bot-mascot.tsx";
+import type { BotSpace } from "./bots-data.ts";
 import styles from "./bots.module.css";
 
 export type BotFormProps =
 	| {
 			readonly mode: "create";
-			readonly piWorkspace: WorkspaceId | undefined;
+			readonly defaultWorkspace: WorkspaceId | undefined;
+			readonly writableSpaces: readonly BotSpace[];
+			readonly developerMode: boolean;
 			readonly initialTemplate?: BotTemplate;
 			readonly onClose: () => void;
 			readonly onCreated: (session: SessionId) => void;
 	  }
 	| {
 			readonly mode: "promote";
-			readonly piWorkspace: WorkspaceId | undefined;
+			readonly defaultWorkspace: WorkspaceId | undefined;
+			readonly writableSpaces: readonly BotSpace[];
+			readonly developerMode: boolean;
 			readonly session: WorkspaceId;
 			readonly sessionName: string;
 			readonly onClose: () => void;
@@ -31,17 +38,17 @@ export type BotFormProps =
 	  };
 
 function MachineSelect({
-	piWorkspace,
+	workspace,
 	label,
 	value,
 	onChange,
 }: {
-	readonly piWorkspace: WorkspaceId;
+	readonly workspace: WorkspaceId;
 	readonly label: string;
 	readonly value: MachineId | "";
 	readonly onChange: (next: MachineId | "") => void;
 }) {
-	const machines = useMachines(piWorkspace);
+	const machines = useMachines(workspace);
 	if (machines.kind !== "ready" || machines.rows.length === 0) return null;
 	return (
 		<label className={styles.field}>
@@ -51,7 +58,7 @@ function MachineSelect({
 				onChange={(event) => onChange(event.target.value as MachineId | "")}
 				value={value}
 			>
-				<option value="">Default (This device · ~/pi-scratch/bots)</option>
+				<option value="">Default (Space default)</option>
 				{machines.rows.map((row) => (
 					<option key={row.machine} value={row.machine}>
 						{row.name}
@@ -59,6 +66,35 @@ function MachineSelect({
 				))}
 			</select>
 		</label>
+	);
+}
+
+function NewBotModelField({
+	workspace,
+	label,
+	value,
+	onChange,
+}: {
+	readonly workspace: WorkspaceId;
+	readonly label: string;
+	readonly value: ModelChoice | null;
+	readonly onChange: (next: ModelChoice | null) => void;
+}) {
+	const modelsHold = useSessionModels(workspace, "new");
+	if (modelsHold.kind !== "ready" || !modelsHold.rows.some((row) => row.models.length > 0)) return null;
+	return (
+		<div className={styles.field} data-bots-form-model="">
+			<span className={styles.fieldLabel}>{label}</span>
+			<div className={styles.modelPickerWrap}>
+				<ModelPicker
+					models={modelsHold.rows}
+					onChange={onChange}
+					onNone={() => onChange(null)}
+					value={value}
+					variant="field"
+				/>
+			</div>
+		</div>
 	);
 }
 
@@ -77,14 +113,21 @@ export function BotFormSheet(props: BotFormProps) {
 	const [shape, setShape] = useState<ShapeId>(initial.shape);
 	const [color, setColor] = useState<string>(initial.color);
 	const [expression, setExpression] = useState<ExpressionId>(initial.expression);
-	const [pinned, setPinned] = useState(false);
+	const [targetWorkspace, setTargetWorkspace] = useState<WorkspaceId | "">(props.defaultWorkspace ?? "");
+	const [model, setModel] = useState<ModelChoice | null>(null);
+	const [isolateBrain, setIsolateBrain] = useState<boolean>(!props.developerMode || tpl?.consumer === true);
 	const [machine, setMachine] = useState<MachineId | "">("");
 	const [folder, setFolder] = useState("");
+	const [showAdvanced, setShowAdvanced] = useState(false);
 	const [validationError, setValidationError] = useState<string>();
 
 	const creatorHold = useHeld(BotCreator, {}, []);
 	const action = useAction();
 	const canSubmit = creatorHold.kind === "ready";
+
+	const visibleTemplates = props.developerMode
+		? BOT_TEMPLATES
+		: BOT_TEMPLATES.filter((item) => item.consumer || item.id === "web-scout");
 
 	const applyTemplate = (next: BotTemplate | undefined) => {
 		if (next === undefined) {
@@ -95,6 +138,7 @@ export function BotFormSheet(props: BotFormProps) {
 			setShape(DEFAULT_BOT_SHAPE);
 			setColor(DEFAULT_BOT_COLOR);
 			setExpression(DEFAULT_BOT_EXPRESSION);
+			setIsolateBrain(!props.developerMode);
 			return;
 		}
 		setTemplateId(next.id);
@@ -104,6 +148,7 @@ export function BotFormSheet(props: BotFormProps) {
 		setShape(next.shape);
 		setColor(next.color);
 		setExpression(next.expression);
+		setIsolateBrain(!props.developerMode || next.consumer);
 	};
 
 	const title = props.mode === "promote" ? t("promoteToBot") : t("newBot");
@@ -118,7 +163,7 @@ export function BotFormSheet(props: BotFormProps) {
 		if (props.mode === "promote") {
 			const result = await action.run((ctx) =>
 				creatorHold.held.plain.attachProfile(
-					{ session: props.session, shape, color, expression, role: role.trim(), pinned },
+					{ session: props.session, shape, color, expression, role: role.trim() },
 					ctx,
 				),
 			);
@@ -128,8 +173,9 @@ export function BotFormSheet(props: BotFormProps) {
 			}
 			return;
 		}
-		const chosenMachine = machine !== "" ? machine : undefined;
-		const cleanFolder = folder.trim();
+		const chosenTarget = targetWorkspace !== "" ? targetWorkspace : props.defaultWorkspace;
+		const chosenMachine = props.developerMode && machine !== "" ? machine : undefined;
+		const cleanFolder = props.developerMode ? folder.trim() : "";
 		const result = await action.run((ctx) =>
 			creatorHold.held.plain.createBot(
 				{
@@ -139,7 +185,9 @@ export function BotFormSheet(props: BotFormProps) {
 					shape,
 					color,
 					expression,
-					pinned,
+					isolateBrain,
+					...(chosenTarget === undefined ? {} : { targetWorkspace: chosenTarget }),
+					...(model === null ? {} : { model }),
 					...(chosenMachine === undefined ? {} : { machine: chosenMachine }),
 					...(cleanFolder.length === 0 ? {} : { folder: cleanFolder }),
 				},
@@ -153,6 +201,7 @@ export function BotFormSheet(props: BotFormProps) {
 	};
 
 	const previewAvatar = { shape, color, expression };
+	const effectiveSpace = targetWorkspace !== "" ? targetWorkspace : props.defaultWorkspace;
 
 	return (
 		<SheetFrame onClose={props.onClose} title={title}>
@@ -169,7 +218,7 @@ export function BotFormSheet(props: BotFormProps) {
 							>
 								{t("blankBot")}
 							</button>
-							{BOT_TEMPLATES.map((item) => (
+							{visibleTemplates.map((item) => (
 								<button
 									aria-pressed={templateId === item.id}
 									className={templateId === item.id ? styles.pickerChipActive : styles.pickerChip}
@@ -185,12 +234,32 @@ export function BotFormSheet(props: BotFormProps) {
 				)}
 
 				<div className={styles.formPreview}>
-					<BotMascot activeHeader avatar={previewAvatar} label={name || title} size={72} />
+					<BotMascot activeHeader avatar={previewAvatar} label={name || title} size={68} />
 					<div className={styles.formPreviewText}>
 						<Text className={styles.formPreviewName}>{name.trim() || t("newBot")}</Text>
 						{role.trim().length > 0 && <Text className={styles.formPreviewRole}>{role.trim()}</Text>}
 					</div>
 				</div>
+
+				{props.mode === "create" && props.writableSpaces.length > 1 && (
+					<label className={styles.field}>
+						<span className={styles.fieldLabel}>{t("spaceLabel")}</span>
+						<select
+							className={styles.select}
+							onChange={(event) => {
+								setTargetWorkspace(event.target.value as WorkspaceId);
+								setModel(null);
+							}}
+							value={effectiveSpace ?? ""}
+						>
+							{props.writableSpaces.map((space) => (
+								<option key={space.workspace} value={space.workspace}>
+									{space.name}
+								</option>
+							))}
+						</select>
+					</label>
+				)}
 
 				{props.mode === "create" && (
 					<label className={styles.field}>
@@ -212,36 +281,20 @@ export function BotFormSheet(props: BotFormProps) {
 					/>
 				</label>
 
+				{props.mode === "create" && effectiveSpace !== undefined && (
+					<NewBotModelField label={t("modelLabel")} onChange={setModel} value={model} workspace={effectiveSpace} />
+				)}
+
 				{props.mode === "create" && (
-					<>
-						<label className={styles.field}>
-							<span className={styles.fieldLabel}>{t("personaLabel")}</span>
-							<TextArea
-								onValueChange={(value) => setPersona(value)}
-								placeholder={t("personaPlaceholder")}
-								rows={4}
-								value={persona}
-							/>
-						</label>
-
-						{props.piWorkspace !== undefined && (
-							<MachineSelect
-								label={t("machineLabel")}
-								onChange={setMachine}
-								piWorkspace={props.piWorkspace}
-								value={machine}
-							/>
-						)}
-
-						<label className={styles.field}>
-							<span className={styles.fieldLabel}>{t("folderLabel")}</span>
-							<Input
-								onValueChange={(value) => setFolder(value)}
-								placeholder={t("folderPlaceholder")}
-								value={folder}
-							/>
-						</label>
-					</>
+					<label className={styles.field}>
+						<span className={styles.fieldLabel}>{t("personaLabel")}</span>
+						<TextArea
+							onValueChange={(value) => setPersona(value)}
+							placeholder={t("personaPlaceholder")}
+							rows={4}
+							value={persona}
+						/>
+					</label>
 				)}
 
 				<AvatarPicker
@@ -253,10 +306,48 @@ export function BotFormSheet(props: BotFormProps) {
 					shape={shape}
 				/>
 
-				<label className={styles.checkboxRow}>
-					<input checked={pinned} onChange={(event) => setPinned(event.target.checked)} type="checkbox" />
-					<span>{t("pinnedLabel")}</span>
-				</label>
+				{props.mode === "create" && props.developerMode && (
+					<div className={styles.advancedBlock}>
+						<button
+							aria-expanded={showAdvanced}
+							className={styles.advancedToggle}
+							onClick={() => setShowAdvanced((open) => !open)}
+							type="button"
+						>
+							{t("advancedOptions")}
+						</button>
+						{showAdvanced && (
+							<div className={styles.advancedFields}>
+								<label className={styles.checkboxRow}>
+									<input
+										checked={isolateBrain}
+										onChange={(event) => setIsolateBrain(event.target.checked)}
+										type="checkbox"
+									/>
+									<span>{t("cleanBrainLabel")}</span>
+								</label>
+
+								{effectiveSpace !== undefined && (
+									<MachineSelect
+										label={t("machineLabel")}
+										onChange={setMachine}
+										value={machine}
+										workspace={effectiveSpace}
+									/>
+								)}
+
+								<label className={styles.field}>
+									<span className={styles.fieldLabel}>{t("folderLabel")}</span>
+									<Input
+										onValueChange={(value) => setFolder(value)}
+										placeholder={t("folderPlaceholder")}
+										value={folder}
+									/>
+								</label>
+							</div>
+						)}
+					</div>
+				)}
 
 				{validationError !== undefined && <ErrorLine text={validationError} />}
 				{action.error !== undefined && <ErrorLine text={action.error} />}

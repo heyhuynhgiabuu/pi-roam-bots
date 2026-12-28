@@ -1,4 +1,5 @@
 import {
+	arr,
 	bool,
 	defineSummary,
 	editor,
@@ -23,7 +24,7 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { MachineId } from "@earendil-works/pi-roam/v1/environments";
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
-import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { ModelChoiceOrNull, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { messages } from "./messages.ts";
 import { botsPlugin } from "./plugin.ts";
 
@@ -34,6 +35,18 @@ export const BotsApp = botsPlugin.app("app");
 
 export const MAX_MEMORY_BYTES = 16_384;
 export const MAX_INLINE_MEMORY_BYTES = 4_096;
+
+export const MAX_BOT_MEMORY_NOTES = 50;
+export const MAX_PERSON_MEMORY_NOTES = 30;
+export const MAX_MEMORY_NOTE_CHARS = 240;
+export const MAX_MEMORY_PROMPT_BYTES = 4_096;
+export const MAX_PERSONAL_PROMPT_BYTES = 2_048;
+
+/**
+ * Per-person tri-state pin mark on a BotProfileKind row:
+ * 1 = pinned, 0 = unset (inherits legacy shared pin), -1 = explicitly unpinned by this person.
+ */
+export const BotPinned = botsPlugin.mark("pinned", int({ min: -1, max: 1 }), 0);
 
 export const BotProfileSummary = defineSummary({
 	version: 1,
@@ -59,7 +72,7 @@ export const BotProfileUpdate = obj({
 
 export type BotProfileUpdate = Static<typeof BotProfileUpdate>;
 
-/** Metadata turning any SessionWorkspace into a Bot with a Bloub mascot, role, and pin state. */
+/** Metadata turning any SessionWorkspace into a Bot with a Bloub mascot, role, and legacy pin state. */
 export const BotProfileKind = botsPlugin.thing("profile", {
 	version: 1,
 	make: { atLeast: editor },
@@ -102,6 +115,10 @@ export const CreateBotInput = obj({
 	machine: opt(MachineId),
 	folder: opt(str({ max: 1_024 })),
 	pinned: opt(bool()),
+	targetWorkspace: opt(WorkspaceId),
+	isolateBrain: opt(bool()),
+	voiceId: opt(str({ max: 80 })),
+	model: opt(ModelChoiceOrNull),
 });
 
 export type CreateBotInput = Static<typeof CreateBotInput>;
@@ -125,6 +142,7 @@ export const SavePersonaInput = obj({
 export const DuplicateBotInput = obj({
 	session: WorkspaceId,
 	name: opt(str({ min: 1, max: 80 })),
+	targetWorkspace: opt(WorkspaceId),
 });
 
 /** Person-only helper for creating, promoting, duplicating bots, and saving Persona instructions. */
@@ -139,6 +157,105 @@ export const BotCreator = botsPlugin.remote("creator", {
 		attachProfile: method(AttachProfileInput, obj({ profile: BotProfileId })),
 		savePersona: method(SavePersonaInput, nul()),
 		duplicateBot: method(DuplicateBotInput, obj({ session: SessionId, profile: BotProfileId })),
+	},
+});
+
+/** Cross-device synced voice choice per bot session (replaces localStorage-only voice selection). */
+export const BotVoice = botsPlugin.remote("voice-choice", {
+	version: 1,
+	params: { session: SessionId },
+	hostAddress: () => Server(),
+	admission: obj({ canEdit: bool() }),
+	state: {
+		voiceId: str(),
+		canEdit: bool(),
+	},
+	methods: {
+		set: method(obj({ voiceId: str({ max: 80 }) }), nul()),
+	},
+});
+
+export const MemoryNote = obj({
+	id: str(),
+	text: str(),
+	createdAt: int(),
+	byName: str(),
+	until: opt(str()),
+});
+
+export type MemoryNote = Static<typeof MemoryNote>;
+
+export const PersonNote = obj({
+	id: str(),
+	text: str(),
+	createdAt: int(),
+});
+
+export type PersonNote = Static<typeof PersonNote>;
+
+export const BotPromptBundle = obj({
+	botNotes: arr(MemoryNote),
+	personalNotes: arr(PersonNote),
+	isShared: bool(),
+	botName: str(),
+});
+
+export type BotPromptBundle = Static<typeof BotPromptBundle>;
+
+/**
+ * Consumer-grade structured memory notes per bot (SQLite-backed, works on both Mac and sandboxed Gondolin bots).
+ * Admitted to persons with access to the session AND to the session's own worker.
+ */
+export const BotMemoryNotes = botsPlugin.remote("memory-notes", {
+	version: 1,
+	params: { session: SessionId },
+	hostAddress: () => Server(),
+	admission: obj({
+		canEdit: bool(),
+		isWorker: bool(),
+		person: opt(PersonId),
+	}),
+	state: {
+		notes: arr(MemoryNote),
+		usePersonalProfile: bool(),
+		canEdit: bool(),
+	},
+	methods: {
+		add: method(
+			obj({
+				text: str({ min: 1, max: MAX_MEMORY_NOTE_CHARS }),
+				until: opt(str({ max: 16 })),
+			}),
+			MemoryNote,
+		),
+		forget: method(
+			obj({
+				id: opt(str({ max: 80 })),
+				match: opt(str({ min: 3, max: 160 })),
+			}),
+			obj({
+				removed: int(),
+				ambiguous: opt(arr(obj({ id: str(), text: str() }))),
+			}),
+		),
+		setUsePersonalProfile: method(obj({ enabled: bool() }), nul()),
+		status: method(obj({}), obj({ isShared: bool(), usePersonalProfile: bool(), personalProfileActive: bool() })),
+		promptBundle: method(obj({}), BotPromptBundle),
+	},
+});
+
+/** Per-person profile notes ("What bots know about me") injected ONLY into single-person private bots. */
+export const PersonMemoryNotes = botsPlugin.remote("person-memory", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({ person: PersonId }),
+	state: {
+		notes: arr(PersonNote),
+	},
+	methods: {
+		add: method(obj({ text: str({ min: 1, max: MAX_MEMORY_NOTE_CHARS }) }), PersonNote),
+		remove: method(obj({ id: str({ min: 1, max: 80 }) }), obj({ removed: int() })),
 	},
 });
 
@@ -158,7 +275,7 @@ export const BotMemoryRead = union([
 
 export type BotMemoryRead = Static<typeof BotMemoryRead>;
 
-/** Confined person-only reader/writer for a ThisDevice bot's `<folder>/.pi/MEMORY.md`. */
+/** Legacy confined person-only reader/writer for a ThisDevice bot's `<folder>/.pi/MEMORY.md`. */
 export const BotMemory = botsPlugin.remote("memory", {
 	version: 1,
 	params: {},
@@ -178,6 +295,7 @@ export const AllBots = botsPlugin.selection("all-bots", {
 	kinds: [BotProfileKind],
 	depth: "everything",
 	sort: [
+		{ by: "mark", mark: BotPinned.name, dir: "desc" },
 		{ by: "summary", field: "pinned", dir: "desc" },
 		{ by: "name", dir: "asc" },
 	],

@@ -11,12 +11,17 @@ import styles from "./bots.module.css";
 
 function BotCard({
 	bot,
+	showSpaceBadge,
 	onOpen,
 }: {
 	readonly bot: BotItem;
+	readonly showSpaceBadge: boolean;
 	readonly onOpen: () => void;
 }) {
 	const [hovered, setHovered] = useState(false);
+	const subtitle =
+		showSpaceBadge && bot.spaceName.length > 0 ? `${bot.spaceName} · ${bot.status.subtitle}` : bot.status.subtitle;
+
 	return (
 		<button
 			className={styles.botCard}
@@ -39,7 +44,7 @@ function BotCard({
 				/>
 			</div>
 			<div className={styles.botCardName}>{bot.name}</div>
-			<div className={styles.botCardStatus}>{bot.status.subtitle}</div>
+			<div className={styles.botCardStatus}>{subtitle}</div>
 		</button>
 	);
 }
@@ -75,7 +80,9 @@ function TemplateCard({
 }
 
 export function BotsHome({
-	piWorkspace,
+	defaultWorkspace,
+	canCreateBot,
+	developerMode,
 	bots,
 	narrow,
 	onOpenBot,
@@ -83,7 +90,9 @@ export function BotsHome({
 	onPickTemplate,
 	onStartedChat,
 }: {
-	readonly piWorkspace: WorkspaceId | undefined;
+	readonly defaultWorkspace: WorkspaceId | undefined;
+	readonly canCreateBot: boolean;
+	readonly developerMode: boolean;
 	readonly bots: readonly BotItem[];
 	readonly narrow: boolean;
 	readonly onOpenBot: (session: SessionId) => void;
@@ -94,6 +103,12 @@ export function BotsHome({
 	const { t } = useMessages(messages);
 	const [showQuickChat, setShowQuickChat] = useState(false);
 
+	const visibleTemplates = developerMode
+		? BOT_TEMPLATES
+		: BOT_TEMPLATES.filter((item) => item.consumer || item.id === "web-scout");
+	const distinctSpaces = new Set(bots.map((b) => b.spaceName)).size;
+	const showSpaceBadge = distinctSpaces > 1;
+
 	if (narrow) {
 		return (
 			<div className={styles.mobileHome} data-bots-mobile-home="">
@@ -101,9 +116,11 @@ export function BotsHome({
 					<Heading level={2} size={4}>
 						{t("bots")}
 					</Heading>
-					<Button density="compact" hierarchy="primary" iconStart={<AddIcon />} onClick={onNewBot}>
-						{t("newBot")}
-					</Button>
+					{canCreateBot && (
+						<Button density="compact" hierarchy="primary" iconStart={<AddIcon />} onClick={onNewBot}>
+							{t("newBot")}
+						</Button>
+					)}
 				</div>
 
 				<div className={styles.mobileContactList}>
@@ -117,7 +134,11 @@ export function BotsHome({
 							<BotMascot avatar={bot.avatar} label={bot.name} size={36} status={bot.status.kind} />
 							<div className={styles.workRowBody}>
 								<div className={styles.workRowTitle}>{bot.name}</div>
-								<Text className={styles.workRowMeta}>{bot.status.subtitle}</Text>
+								<Text className={styles.workRowMeta}>
+									{showSpaceBadge && bot.spaceName.length > 0
+										? `${bot.spaceName} · ${bot.status.subtitle}`
+										: bot.status.subtitle}
+								</Text>
 							</div>
 							{bot.status.badge === "question" && <span className={styles.badgeQuestion}>?</span>}
 							{bot.status.badge === "working" && <span className={styles.badgeWorking}>•••</span>}
@@ -126,10 +147,10 @@ export function BotsHome({
 						</button>
 					))}
 
-					{bots.length === 0 && (
+					{bots.length === 0 && canCreateBot && (
 						<>
 							<Text className={styles.sectionTitle}>{t("templatesLabel")}</Text>
-							{BOT_TEMPLATES.map((template) => (
+							{visibleTemplates.map((template) => (
 								<button
 									className={styles.mobileContactRow}
 									key={template.id}
@@ -151,7 +172,7 @@ export function BotsHome({
 					)}
 				</div>
 
-				{piWorkspace !== undefined && (
+				{developerMode && defaultWorkspace !== undefined && (
 					<div className={styles.mobileQuickChat}>
 						<button
 							aria-expanded={showQuickChat}
@@ -163,7 +184,7 @@ export function BotsHome({
 						</button>
 						{showQuickChat && (
 							<div className={styles.homeComposer}>
-								<StartComposer onStarted={onStartedChat} place={piWorkspace} />
+								<StartComposer onStarted={onStartedChat} place={defaultWorkspace} />
 							</div>
 						)}
 					</div>
@@ -174,26 +195,34 @@ export function BotsHome({
 
 	return (
 		<div className={styles.homeRoot}>
-			{piWorkspace !== undefined && (
+			{developerMode && defaultWorkspace !== undefined && (
 				<div className={styles.homeComposer}>
-					<StartComposer onStarted={onStartedChat} place={piWorkspace} />
+					<StartComposer onStarted={onStartedChat} place={defaultWorkspace} />
 				</div>
 			)}
 
 			<div className={styles.homeGrid}>
 				{bots.map((bot) => (
-					<BotCard bot={bot} key={bot.session} onOpen={() => onOpenBot(bot.session)} />
+					<BotCard
+						bot={bot}
+						key={bot.session}
+						onOpen={() => onOpenBot(bot.session)}
+						showSpaceBadge={showSpaceBadge}
+					/>
 				))}
 				{bots.length === 0 &&
-					BOT_TEMPLATES.map((template) => (
+					canCreateBot &&
+					visibleTemplates.map((template) => (
 						<TemplateCard key={template.id} onPick={() => onPickTemplate(template)} template={template} />
 					))}
-				<button className={styles.newBotCard} onClick={onNewBot} type="button">
-					<span className={styles.newBotCardIcon}>
-						<AddIcon />
-					</span>
-					<span className={styles.botCardName}>{t("newBot")}</span>
-				</button>
+				{canCreateBot && (
+					<button className={styles.newBotCard} onClick={onNewBot} type="button">
+						<span className={styles.newBotCardIcon}>
+							<AddIcon />
+						</span>
+						<span className={styles.botCardName}>{t("newBot")}</span>
+					</button>
+				)}
 			</div>
 		</div>
 	);

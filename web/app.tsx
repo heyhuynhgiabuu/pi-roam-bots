@@ -1,5 +1,5 @@
 import { Drawer } from "@earendil-works/elanor-react";
-import { type SessionId, type WorkspaceId, withTicks } from "@earendil-works/pi-roam/v1";
+import { MyMarks, reportError, type SessionId, Workspace, type WorkspaceId, withTicks } from "@earendil-works/pi-roam/v1";
 import {
 	type AppProps,
 	CheckIcon,
@@ -17,18 +17,19 @@ import {
 	useMessages,
 	useNarrowViewport,
 	useSheet,
-	useWorkspace,
 } from "@earendil-works/pi-roam/v1/web";
 import { TitleBarItem } from "@earendil-works/pi-roam/v1/web/chrome";
 import { useEffect, useRef, useState } from "react";
 import type { BotTemplate } from "../bot-templates.ts";
-import { BotCreator, BotProfileKind, BotsApp } from "../contract.ts";
+import { BotCreator, BotPinned, BotsApp } from "../contract.ts";
 import { messages } from "../messages.ts";
 import { AutomationsView } from "./automations-view.tsx";
 import { BotFormSheet } from "./bot-form.tsx";
 import { BotSessionView } from "./bot-view.tsx";
-import { type BotItem, useBotsData } from "./bots-data.ts";
+import type { BotItem } from "./bots-data.ts";
+import { BotsDataProvider, useBotsData } from "./bots-data-provider.tsx";
 import styles from "./bots.module.css";
+import { useDeveloperMode } from "./consumer-prefs.ts";
 import { BotsHome } from "./home.tsx";
 import { ReportsView } from "./reports-view.tsx";
 import {
@@ -49,15 +50,22 @@ type ModalState =
 	| { readonly kind: "create"; readonly template?: BotTemplate }
 	| { readonly kind: "promote"; readonly session: WorkspaceId; readonly name: string };
 
-const NO_READ = [] as const;
+export function BotsAppView(props: AppProps<BotsRouteValue>) {
+	return (
+		<BotsDataProvider>
+			<BotsAppShell {...props} />
+		</BotsDataProvider>
+	);
+}
 
-export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValue>) {
+function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 	const { t } = useMessages(messages);
 	const links = useLinks();
 	const host = useHost();
 	const narrow = useNarrowViewport();
 	const sheet = useSheet();
 	const data = useBotsData();
+	const { developerMode } = useDeveloperMode(data.hasPiRoot);
 
 	const [collapsed, setCollapsed] = useState(false);
 	const [desktopPanelOpen, setDesktopPanelOpen] = useState(false);
@@ -80,7 +88,6 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 		}
 	}, [drawerOpen]);
 
-	const piWsHold = useWorkspace(data.piWorkspace, NO_READ);
 	const creatorHold = useHeld(BotCreator, {}, []);
 	const action = useAction();
 
@@ -124,37 +131,65 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 	};
 
 	const handleTogglePin = async (bot: BotItem) => {
-		await action.run((ctx) =>
+		const nextPinned = !bot.pinned;
+		// Tri-state mark (1 = pinned, -1 = unpinned override for legacy-pinned bots, 0 = unset) keeps pins strictly per-person.
+		const markValue = nextPinned ? 1 : bot.legacyPinned ? -1 : 0;
+		const res = await action.run((ctx) =>
 			host.root(async (rootCtx) => {
-				const obj = await rootCtx.get(BotProfileKind.contract, { workspace: bot.session, thing: bot.profileId });
-				const edit = withTicks(obj, "edit");
-				if (edit !== undefined) await edit.update({ pinned: !bot.pinned }, rootCtx);
+				const marks = await rootCtx.get(MyMarks, {});
+				await marks.set(
+					{ workspace: bot.session, row: bot.profileId, mark: BotPinned.name, value: markValue },
+					rootCtx,
+				);
 			}, ctx),
 		);
+		if (res.kind === "failed") throw new Error(res.error);
 	};
 
 	const handleDuplicate = async (bot: BotItem) => {
 		if (creatorHold.kind !== "ready") return;
-		const res = await action.run((ctx) => creatorHold.held.plain.duplicateBot({ session: bot.session }, ctx));
+		const parentWritable = data.writableSpaces.some((s) => s.workspace === bot.parentWorkspace);
+		const fallbackTarget = parentWritable ? undefined : data.defaultTargetWorkspace;
+		const res = await action.run((ctx) =>
+			creatorHold.held.plain.duplicateBot(
+				{
+					session: bot.session,
+					...(fallbackTarget === undefined ? {} : { targetWorkspace: fallbackTarget }),
+				},
+				ctx,
+			),
+		);
 		if (res.kind === "failed") throw new Error(res.error);
 		if (res.kind === "done") openSession(res.value.session);
 	};
 
 	const handleArchive = async (bot: BotItem) => {
-		if (piWsHold.kind !== "ready" || piWsHold.held.can.move === undefined) return;
-		const move = piWsHold.held.can.move;
-		const res = await action.run((ctx) => move.archiveWorkspace({ workspace: bot.session, archived: true }, ctx));
+		const res = await action.run((ctx) =>
+			host.root(async (rootCtx) => {
+				const parentWs = await rootCtx.get(Workspace, { workspace: bot.parentWorkspace });
+				const move = withTicks(parentWs, "move");
+				if (move === undefined) throw new Error("Not allowed to archive this bot.");
+				await move.archiveWorkspace({ workspace: bot.session, archived: true }, rootCtx);
+			}, ctx),
+		);
 		if (res.kind === "failed") throw new Error(res.error);
 		if (res.kind === "done" && activeSession === bot.session) openRoute(HOME);
 	};
 
 	const handleDelete = async (bot: BotItem) => {
-		if (piWsHold.kind !== "ready" || piWsHold.held.can.move === undefined) return;
-		const move = piWsHold.held.can.move;
-		const res = await action.run((ctx) => move.removeWorkspace({ workspace: bot.session }, ctx));
+		const res = await action.run((ctx) =>
+			host.root(async (rootCtx) => {
+				const parentWs = await rootCtx.get(Workspace, { workspace: bot.parentWorkspace });
+				const move = withTicks(parentWs, "move");
+				if (move === undefined) throw new Error("Not allowed to delete this bot.");
+				await move.removeWorkspace({ workspace: bot.session }, rootCtx);
+			}, ctx),
+		);
 		if (res.kind === "failed") throw new Error(res.error);
 		if (res.kind === "done" && activeSession === bot.session) openRoute(HOME);
 	};
+
+	const settingsTargetWorkspace = data.hasPiRoot ? data.piWorkspace : data.firstAccessibleWorkspace;
 
 	let main: React.ReactNode;
 	switch (screen.kind) {
@@ -168,8 +203,8 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 		case "global-settings":
 			main = (
 				<div className={styles.settingsWrap}>
-					{data.piWorkspace !== undefined ? (
-						<Settings target={{ kind: "workspace", workspace: data.piWorkspace }} />
+					{settingsTargetWorkspace !== undefined ? (
+						<Settings target={{ kind: "workspace", workspace: settingsTargetWorkspace }} />
 					) : (
 						<output>{t("loading")}</output>
 					)}
@@ -192,6 +227,7 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 				<BotSessionView
 					automations={data.automations.filter((row) => row.parent === screen.session)}
 					bot={activeBot}
+					developerMode={developerMode}
 					key={screen.session}
 					narrow={narrow}
 					onArchive={handleArchive}
@@ -200,6 +236,7 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 					onOpenSettings={() => route.go(SETTINGS)}
 					onPromote={() => setModal({ kind: "promote", session: screen.session, name: activeSessionName })}
 					onTogglePanel={togglePanel}
+					onTogglePin={handleTogglePin}
 					panelOpen={panelOpen}
 					session={screen.session}
 					sessionName={activeSessionName}
@@ -233,12 +270,14 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 			main = (
 				<BotsHome
 					bots={data.bots}
+					canCreateBot={data.writableSpaces.length > 0}
+					defaultWorkspace={data.defaultTargetWorkspace}
+					developerMode={developerMode}
 					narrow={narrow}
 					onNewBot={() => setModal({ kind: "create" })}
 					onOpenBot={openSession}
 					onPickTemplate={(template) => setModal({ kind: "create", template })}
 					onStartedChat={openSession}
-					piWorkspace={data.piWorkspace}
 				/>
 			);
 			break;
@@ -250,9 +289,10 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 			activeSession={activeSession}
 			collapsed={!narrow && collapsed}
 			data={data}
-			onArchive={(bot) => handleArchive(bot).catch(() => {})}
-			onDelete={(bot) => handleDelete(bot).catch(() => {})}
-			onDuplicate={(bot) => handleDuplicate(bot).catch(() => {})}
+			developerMode={developerMode}
+			onArchive={(bot) => handleArchive(bot).catch((error) => reportError("work.bots.archive", error))}
+			onDelete={(bot) => handleDelete(bot).catch((error) => reportError("work.bots.delete", error))}
+			onDuplicate={(bot) => handleDuplicate(bot).catch((error) => reportError("work.bots.duplicate", error))}
 			onNavigateRoute={openRoute}
 			onNewBot={() => {
 				if (sheet.isOpen("rail")) sheet.close();
@@ -264,7 +304,7 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 				setModal({ kind: "promote", session, name });
 			}}
 			onToggleCollapse={() => (narrow ? sheet.close() : setCollapsed((c) => !c))}
-			onTogglePin={handleTogglePin}
+			onTogglePin={(bot) => handleTogglePin(bot).catch((error) => reportError("work.bots.pin", error))}
 		/>
 	);
 
@@ -340,39 +380,45 @@ export function BotsAppView({ root, path, focus, route }: AppProps<BotsRouteValu
 							<span>{t("reports")}</span>
 							{unreadReports > 0 && <span className={styles.badgeDot} />}
 						</button>
-						<button
-							aria-current={screen.kind === "work" ? "page" : undefined}
-							className={screen.kind === "work" ? styles.mobileTabBtnActive : styles.mobileTabBtn}
-							onClick={() => openRoute(WORK)}
-							type="button"
-						>
-							<CheckIcon />
-							<span>{t("work")}</span>
-							{workCount > 0 && <span className={styles.navBadgeBlue}>{workCount}</span>}
-						</button>
+						{(developerMode || workCount > 0) && (
+							<button
+								aria-current={screen.kind === "work" ? "page" : undefined}
+								className={screen.kind === "work" ? styles.mobileTabBtnActive : styles.mobileTabBtn}
+								onClick={() => openRoute(WORK)}
+								type="button"
+							>
+								<CheckIcon />
+								<span>{t("work")}</span>
+								{workCount > 0 && <span className={styles.navBadgeBlue}>{workCount}</span>}
+							</button>
+						)}
 					</nav>
 				)}
 			</main>
 
 			{modal.kind === "create" && (
 				<BotFormSheet
+					defaultWorkspace={data.defaultTargetWorkspace}
+					developerMode={developerMode}
 					key={modal.template?.id ?? "blank"}
 					mode="create"
 					onClose={() => setModal({ kind: "none" })}
 					onCreated={(session) => openSession(session)}
-					piWorkspace={data.piWorkspace}
+					writableSpaces={data.writableSpaces}
 					{...(modal.template === undefined ? {} : { initialTemplate: modal.template })}
 				/>
 			)}
 			{modal.kind === "promote" && (
 				<BotFormSheet
+					defaultWorkspace={data.defaultTargetWorkspace}
+					developerMode={developerMode}
 					key={modal.session}
 					mode="promote"
 					onClose={() => setModal({ kind: "none" })}
 					onPromoted={(session) => openSession(session)}
-					piWorkspace={data.piWorkspace}
 					session={modal.session}
 					sessionName={modal.name}
+					writableSpaces={data.writableSpaces}
 				/>
 			)}
 		</div>
