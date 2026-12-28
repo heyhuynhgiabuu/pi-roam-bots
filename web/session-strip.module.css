@@ -1,0 +1,232 @@
+.strip {
+	--line: var(--semantic-dimension-border-width-default);
+	--edge: var(--semantic-color-border-secondary);
+	display: flex;
+	align-items: center;
+	flex: none;
+	background: var(--semantic-color-background-surface);
+	position: relative;
+	isolation: isolate;
+}
+
+.strip [data-icon-button] {
+	min-inline-size: var(--semantic-dimension-size-medium);
+	min-block-size: var(--semantic-dimension-size-medium);
+}
+
+.strip::after {
+	content: "";
+	position: absolute;
+	inset-inline: 0;
+	inset-block-end: 0;
+	border-block-end: var(--line) solid var(--edge);
+	z-index: -1;
+}
+
+.stripList {
+	border-block-end: 0;
+	gap: 0;
+	min-inline-size: 0;
+}
+
+@container coding-session (width < 15rem) {
+	.strip {
+		flex-wrap: wrap;
+		justify-content: flex-end;
+	}
+
+	.stripList:has(.stripViews > *) {
+		flex: 1 0 100%;
+	}
+}
+
+.stripViews {
+	--fade: var(--semantic-dimension-size-scroll-area-fade);
+	--fade-start: 0px;
+	--fade-end: 0px;
+	display: flex;
+	min-inline-size: 0;
+	overflow-x: auto;
+	overscroll-behavior-x: contain;
+	scrollbar-width: none;
+	scroll-padding-inline: var(--fade);
+	mask-image: linear-gradient(
+		to right,
+		transparent,
+		var(--semantic-color-background-canvas) var(--fade-start),
+		var(--semantic-color-background-canvas) calc(100% - var(--fade-end)),
+		transparent
+	);
+}
+
+.stripViews[data-fade-start] {
+	--fade-start: var(--fade);
+}
+
+.stripViews[data-fade-end] {
+	--fade-end: var(--fade);
+}
+
+.stripViews::-webkit-scrollbar {
+	display: none;
+}
+
+.stripTab {
+	display: flex;
+	position: relative;
+	block-size: calc(var(--semantic-dimension-size-large) - var(--semantic-dimension-space-padding-x-small));
+	color: var(--semantic-color-text-secondary);
+}
+
+.stripList > .stripTab {
+	flex: none;
+}
+
+.stripViews:has(> :only-child) {
+	--fade: 0px;
+}
+
+.stripViews .stripTab {
+	flex: none;
+	min-inline-size: 0;
+	max-inline-size: 12rem;
+}
+
+@container coding-session (width < 24rem) {
+	.stripViews .stripTab {
+		max-inline-size: min(12rem, 100% - 2 * var(--fade));
+	}
+}
+
+.stripTab[data-active] {
+	background: var(--semantic-color-background-canvas);
+	color: var(--semantic-color-text-primary);
+}
+
+.stripTab::before {
+	content: "";
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	border-inline-end: var(--line) solid var(--edge);
+}
+
+.stripTab[data-active]::before {
+	border-block-start: var(--line) solid var(--semantic-color-background-fill-selected);
+}
+
+.tabButton {
+	display: flex;
+	flex: 1 1 auto;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-small);
+	margin-inline: 0;
+	padding: 0 var(--semantic-dimension-space-padding-medium);
+	font: var(--semantic-typography-ui-secondary);
+	color: inherit;
+	touch-action: manipulation;
+	-webkit-tap-highlight-color: transparent;
+}
+
+.stripViews .tabButton {
+	min-inline-size: 0;
+}
+
+.stripViews .tabButton:not(:last-child) {
+	padding-inline-end: 0;
+}
+
+.tabButton::after {
+	content: none;
+}
+
+.tabButton:focus-visible,
+.tabClose:focus-visible {
+	outline: var(--semantic-dimension-border-width-focus-ring) solid var(--semantic-color-focus-ring);
+	outline-offset: calc(-1 * (var(--semantic-dimension-border-width-focus-ring) + var(--line)));
+	border-radius: 0;
+}
+
+.tabTitle {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.stripTab[data-coding-pending] .tabTitle {
+	font-style: italic;
+}
+
+.tabClose {
+	align-self: center;
+}
+
+.stripTab[data-clipped] .tabClose {
+	visibility: hidden;
+}
+
+.unseenLabel {
+	position: absolute;
+	inline-size: 1px;
+	block-size: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
+
+.unseen {
+	background: var(--semantic-color-icon-information);
+	block-size: var(--semantic-dimension-size-xx-small);
+	border-radius: var(--semantic-dimension-radius-full);
+	flex: none;
+	inline-size: var(--semantic-dimension-size-xx-small);
+}
+
+.choices {
+	max-block-size: min(60dvh, 36rem);
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+
+.unopened {
+	--glyph-inset: calc((100% - var(--semantic-dimension-size-icon)) / 2 + var(--semantic-dimension-space-gap-xx-small));
+	background: var(--semantic-color-icon-primary);
+	block-size: var(--semantic-dimension-size-xxx-small);
+	border-radius: var(--semantic-dimension-radius-full);
+	inline-size: var(--semantic-dimension-size-xxx-small);
+	inset-block-start: var(--glyph-inset);
+	inset-inline-end: var(--glyph-inset);
+	pointer-events: none;
+	position: absolute;
+}
+
+@media (prefers-contrast: more) {
+	.strip {
+		--edge: var(--semantic-color-border-primary);
+	}
+}
+
+@media (forced-colors: active) {
+	.stripViews {
+		--fade: 0px;
+		mask-image: none;
+	}
+
+	.stripTab[data-active]::before {
+		border-block-start-color: Highlight;
+		forced-color-adjust: none;
+	}
+
+	.unseen,
+	.unopened {
+		background: CanvasText;
+		forced-color-adjust: none;
+	}
+}
+
+/* Restore CodingApp's phone top-padding reset lost when SessionStripView replaces coding.module.css's `.strip`. */
+@media (width < 48rem) {
+	:global([data-coding-session]:not(:has([data-coding-session-header])):has([data-coding-strip])) {
+		padding-block-start: 0;
+	}
+}

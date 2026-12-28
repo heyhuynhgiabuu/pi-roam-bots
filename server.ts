@@ -73,7 +73,6 @@ import {
 	type BotProfileUpdate,
 	type BotPromptBundle,
 	BotsApp,
-	BotVoice,
 	MAX_INLINE_MEMORY_BYTES,
 	MAX_MEMORY_BYTES,
 	MAX_MEMORY_NOTE_CHARS,
@@ -91,7 +90,6 @@ import {
 	toPublicMemoryNote,
 	toPublicPersonNote,
 } from "./store.ts";
-import { isSafeVoiceName, serveVoiceRoutes } from "./voice-server.ts";
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -121,13 +119,16 @@ function validatePatch(input: BotProfileUpdate): BotProfileUpdate {
 	};
 }
 
-function validateVoiceId(raw: string): string {
-	const clean = raw.trim();
-	if (clean.length === 0) return "";
-	if (!isSafeVoiceName(clean)) {
-		throw invalid("args", `work.bots: invalid voice name "${clean}"`);
+function resolveCanonicalMemberName(
+	about: string | undefined,
+	personNames: ReadonlyMap<PersonId, string>,
+): string {
+	const needle = about?.trim().toLowerCase() ?? "";
+	if (needle.length === 0) return "";
+	for (const name of personNames.values()) {
+		if (name.trim().toLowerCase() === needle) return name;
 	}
-	return clean;
+	return "";
 }
 
 function validateMemoryText(raw: string): string {
@@ -374,11 +375,10 @@ function capNotesToBudget<T extends { readonly text: string }>(notes: readonly T
 	return out;
 }
 
-export default defineFacet((host, self) => {
+export default defineFacet((host) => {
 	serveStore(host);
 	serveMarks(host, [BotPinned]);
 	serveSelections(host, [AllBots, AllSessions, AllAutomations]);
-	serveVoiceRoutes(self);
 
 	thingServer(host, BotProfileKind, {
 		implement: ({ thing, self }) => {
@@ -438,12 +438,10 @@ export default defineFacet((host, self) => {
 					readonly machine?: MachineId;
 					readonly explicitFolder?: string;
 					readonly isolateBrain?: boolean;
-					readonly voiceId?: string;
 					readonly model?: ModelChoiceOrNull;
 				},
 				ctx: Ctx<PiRoamPrincipal>,
 			) => {
-				const cleanVoiceId = input.voiceId === undefined ? undefined : validateVoiceId(input.voiceId);
 				const things = await ctx.get(Things, {});
 				const pi = await things.pi({}, ctx);
 				const target = input.targetWorkspace ?? pi;
@@ -597,7 +595,6 @@ export default defineFacet((host, self) => {
 						session,
 						profileThing: madeProfile.thing,
 						creatorPerson: admitted.person,
-						...(cleanVoiceId !== undefined ? { voiceId: cleanVoiceId } : {}),
 						usePersonalProfile: true,
 					},
 					ctx,
@@ -626,7 +623,6 @@ export default defineFacet((host, self) => {
 							...(input.machine === undefined ? {} : { machine: input.machine }),
 							...(input.folder === undefined ? {} : { explicitFolder: input.folder }),
 							...(input.isolateBrain === undefined ? {} : { isolateBrain: input.isolateBrain }),
-							...(input.voiceId === undefined ? {} : { voiceId: input.voiceId }),
 							...(input.model === undefined ? {} : { model: input.model }),
 						},
 						ctx,
@@ -763,8 +759,6 @@ export default defineFacet((host, self) => {
 						}
 					}
 
-					const metaRow = (await store.meta.one.page({ session: sessionOf(input.session) }, 1, ctx)).items[0];
-
 					let persona = "";
 					const instIds = await listOwnThingIds(input.session, InstructionsKind.name, ctx);
 					const instId = instIds.at(-1);
@@ -829,7 +823,6 @@ export default defineFacet((host, self) => {
 							...(targetWorkspace === undefined ? {} : { targetWorkspace }),
 							...(inheritedMachine === undefined ? {} : { machine: inheritedMachine }),
 							...(isolateBrain ? { isolateBrain: true } : {}),
-							...(metaRow?.voiceId ? { voiceId: metaRow.voiceId } : {}),
 						},
 						ctx,
 					);
@@ -843,39 +836,6 @@ export default defineFacet((host, self) => {
 						? allow({ person: principal.person })
 						: deny("work.bots: only a person may create bots"),
 				),
-		},
-	);
-
-	host.serve(
-		BotVoice,
-		({ session }, _principal, admitted, objSelf) => {
-			const store = objSelf.get(BotProfileStore, {});
-			const read = objSelf.liveQuery(store.meta.one, { session }, { first: 1 });
-			return {
-				voiceId: objSelf.derive([read], ([{ rows }]) => rows[0]?.voiceId ?? ""),
-				canEdit: constant(admitted.canEdit),
-				set: async ({ voiceId }, ctx) => {
-					if (!admitted.canEdit) {
-						throw forbidden("work.bots: not allowed to change this bot's voice");
-					}
-					const clean = validateVoiceId(voiceId);
-					await store.patchMeta({ session, voiceId: clean }, ctx);
-					return null;
-				},
-			};
-		},
-		{
-			admit: ({ session }, principal, admitSelf) => {
-				if (principal.kind !== "person") {
-					return constant(deny("work.bots: only people may access bot voice settings"));
-				}
-				const gives = admitSelf.get(Gives, { workspace: session, callerKey: callerKey(principal) }).answers;
-				return admitSelf.derive([gives], ([answers]) => {
-					const ans = answers[session];
-					if (ans === undefined) return deny("work.bots: no access to this bot");
-					return allow({ canEdit: ans.ticks.includes("rename") });
-				});
-			},
 		},
 	);
 
@@ -899,28 +859,80 @@ export default defineFacet((host, self) => {
 				),
 				usePersonalProfile: objSelf.derive([readMeta], ([{ rows }]) => rows[0]?.usePersonalProfile ?? true),
 				canEdit: constant(admitted.canEdit),
-				add: async ({ text, until }, ctx) => {
+				add: async ({ text, until, about, replaceId }, ctx) => {
 					if (!admitted.canEdit) {
 						throw forbidden("work.bots: not allowed to edit this bot's memory");
 					}
 					const cleanText = validateMemoryText(text);
-					const cleanUntil = validateUntilDate(until);
+					const cleanUntil = until === undefined ? undefined : validateUntilDate(until);
+					const cleanReplaceId = replaceId?.trim() ?? "";
+
+					if (cleanReplaceId.length > 0) {
+						let replaceByName: string | undefined;
+						if (about !== undefined) {
+							if (about.trim().length === 0) {
+								replaceByName = "";
+							} else {
+								const privacy = await loadPrivacy(ctx);
+								const resolved = resolveCanonicalMemberName(about, privacy.personNames);
+								if (resolved.length > 0) replaceByName = resolved;
+							}
+						}
+						const updated = await store.updateBotMemory(
+							{
+								session,
+								id: cleanReplaceId,
+								text: cleanText,
+								...(cleanUntil === undefined ? {} : { until: cleanUntil }),
+								...(replaceByName === undefined ? {} : { byName: replaceByName }),
+							},
+							ctx,
+						);
+						return toPublicMemoryNote(updated);
+					}
+
 					let byName = "";
-					if (admitted.person !== undefined) {
+					if (about !== undefined) {
+						const privacy = await loadPrivacy(ctx);
+						byName = resolveCanonicalMemberName(about, privacy.personNames);
+					} else if (admitted.person !== undefined) {
 						const privacy = await loadPrivacy(ctx);
 						byName = privacy.personNames.get(admitted.person) ?? "";
 					}
+
 					const saved = await store.addBotMemory(
 						{
 							session,
 							text: cleanText,
+							// Workers always stay attributed to "bot" in byPerson so prompt injection cannot spoof a PersonId.
 							byPerson: admitted.person ?? (admitted.isWorker ? "bot" : ""),
 							byName,
-							until: cleanUntil,
+							until: cleanUntil ?? "",
 						},
 						ctx,
 					);
 					return toPublicMemoryNote(saved);
+				},
+				update: async ({ id, text, until }, ctx) => {
+					if (!admitted.canEdit) {
+						throw forbidden("work.bots: not allowed to edit this bot's memory");
+					}
+					const cleanId = id.trim();
+					if (cleanId.length === 0) {
+						throw invalid("args", "work.bots: memory note id is required");
+					}
+					const cleanText = validateMemoryText(text);
+					const cleanUntil = until === undefined ? undefined : validateUntilDate(until);
+					const updated = await store.updateBotMemory(
+						{
+							session,
+							id: cleanId,
+							text: cleanText,
+							...(cleanUntil === undefined ? {} : { until: cleanUntil }),
+						},
+						ctx,
+					);
+					return toPublicMemoryNote(updated);
 				},
 				forget: async ({ id, match }, ctx) => {
 					if (!admitted.canEdit) {

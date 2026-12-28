@@ -15,10 +15,11 @@ import {
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
 import { useEffect, useState } from "react";
+import { formatBotStatusSubtitle } from "../bot-status.ts";
 import { BotsApp } from "../contract.ts";
 import { messages } from "../messages.ts";
 import { BotMascot } from "./bot-mascot.tsx";
-import type { BotItem, BotsData, OtherChatItem } from "./bots-data.ts";
+import { type BotItem, type BotsData, groupBotsBySpace, type OtherChatItem } from "./bots-data.ts";
 import styles from "./bots.module.css";
 import { AUTOMATIONS, type BotsRouteValue, HOME, REPORTS, SETTINGS, WORK } from "./route.ts";
 
@@ -43,7 +44,6 @@ function BotSidebarRow({
 	bot,
 	active,
 	menuOpen,
-	showSpaceBadge,
 	onToggleMenu,
 	onOpen,
 	onOpenPanel,
@@ -55,7 +55,6 @@ function BotSidebarRow({
 	readonly bot: BotItem;
 	readonly active: boolean;
 	readonly menuOpen: boolean;
-	readonly showSpaceBadge: boolean;
 	readonly onToggleMenu: () => void;
 	readonly onOpen: () => void;
 	readonly onOpenPanel: () => void;
@@ -68,8 +67,7 @@ function BotSidebarRow({
 	const [hovered, setHovered] = useState(false);
 	const [confirmDelete, setConfirmDelete] = useState(false);
 
-	const subtitle =
-		showSpaceBadge && bot.spaceName.length > 0 ? `${bot.spaceName} · ${bot.status.subtitle}` : bot.status.subtitle;
+	const subtitle = formatBotStatusSubtitle(bot.status, t);
 
 	return (
 		<div
@@ -106,20 +104,20 @@ function BotSidebarRow({
 				</button>
 
 				{!hovered && !menuOpen && bot.status.badge === "question" && (
-					<span aria-label={bot.status.subtitle} className={styles.badgeQuestion}>
+					<span aria-label={subtitle} className={styles.badgeQuestion}>
 						?
 					</span>
 				)}
 				{!hovered && !menuOpen && bot.status.badge === "working" && (
-					<span aria-label={bot.status.subtitle} className={styles.badgeWorking}>
+					<span aria-label={subtitle} className={styles.badgeWorking}>
 						•••
 					</span>
 				)}
 				{!hovered && !menuOpen && bot.status.badge === "unread" && (
-					<span aria-label={bot.status.subtitle} className={styles.badgeDot} />
+					<span aria-label={subtitle} className={styles.badgeDot} />
 				)}
 				{!hovered && !menuOpen && bot.status.badge === "failed" && (
-					<span aria-label={bot.status.subtitle} className={styles.badgeFailed}>
+					<span aria-label={subtitle} className={styles.badgeFailed}>
 						!
 					</span>
 				)}
@@ -224,6 +222,7 @@ export function BotsSidebar({
 	const { t } = useMessages(messages);
 	const [showAllOthers, setShowAllOthers] = useState(false);
 	const [openMenuSession, setOpenMenuSession] = useState<SessionId | undefined>(undefined);
+	const [collapsedSpaces, setCollapsedSpaces] = useState<ReadonlySet<WorkspaceId>>(() => new Set());
 
 	useEffect(() => {
 		if (openMenuSession === undefined) return;
@@ -254,14 +253,61 @@ export function BotsSidebar({
 	const autoCount = data.automations.length;
 	const unreadReports = data.bots.filter((b) => b.status.kind === "unread").length;
 
-	// Show space name badge only when bots span more than one space (e.g., My Space + Family Space).
-	const distinctSpaces = new Set(data.bots.map((b) => b.spaceName)).size;
-	const showSpaceBadge = distinctSpaces > 1;
+	const spaceGroups = groupBotsBySpace(data.bots, {
+		piWorkspace: data.piWorkspace,
+		defaultTargetWorkspace: data.defaultTargetWorkspace,
+		myBotsLabel: t("myBots"),
+		sharedBotsLabel: t("sharedBots"),
+	});
+	const showSpaceGroups = spaceGroups.length > 1;
+
+	const toggleSpace = (key: WorkspaceId) => {
+		setCollapsedSpaces((prev) => {
+			const next = new Set(prev);
+			if (next.has(key)) next.delete(key);
+			else next.add(key);
+			return next;
+		});
+	};
 
 	const canCreateBot = data.writableSpaces.length > 0;
 	const showWorkNav = developerMode || workCount > 0;
 	const showAutomationsNav = data.automationsAvailable && (developerMode || autoCount > 0);
 	const showOtherChats = developerMode && data.otherChats.length > 0;
+
+	const renderBotRow = (bot: BotItem) => (
+		<BotSidebarRow
+			active={activeSession === bot.session}
+			bot={bot}
+			key={bot.session}
+			menuOpen={openMenuSession === bot.session}
+			onArchive={() => {
+				setOpenMenuSession(undefined);
+				void onArchive(bot);
+			}}
+			onDelete={() => {
+				setOpenMenuSession(undefined);
+				void onDelete(bot);
+			}}
+			onDuplicate={() => {
+				setOpenMenuSession(undefined);
+				void onDuplicate(bot);
+			}}
+			onOpen={() => {
+				setOpenMenuSession(undefined);
+				onOpenSession(bot.session);
+			}}
+			onOpenPanel={() => {
+				setOpenMenuSession(undefined);
+				onOpenSession(bot.session, true);
+			}}
+			onToggleMenu={() => setOpenMenuSession((curr) => (curr === bot.session ? undefined : bot.session))}
+			onTogglePin={() => {
+				setOpenMenuSession(undefined);
+				void onTogglePin(bot);
+			}}
+		/>
+	);
 
 	if (collapsed) {
 		return (
@@ -285,7 +331,7 @@ export function BotsSidebar({
 							className={activeSession === bot.session ? styles.compactBotActive : styles.compactBot}
 							key={bot.session}
 							onClick={() => onOpenSession(bot.session)}
-							title={`${bot.name} — ${bot.status.subtitle}`}
+							title={`${bot.name} — ${formatBotStatusSubtitle(bot.status, t)}`}
 							type="button"
 						>
 							<BotMascot avatar={bot.avatar} label={bot.name} size={24} status={bot.status.kind} />
@@ -336,44 +382,30 @@ export function BotsSidebar({
 					)}
 				</div>
 
-				<div className={styles.botList}>
-					{data.bots.map((bot) => (
-						<BotSidebarRow
-							active={activeSession === bot.session}
-							bot={bot}
-							key={bot.session}
-							menuOpen={openMenuSession === bot.session}
-							onArchive={() => {
-								setOpenMenuSession(undefined);
-								void onArchive(bot);
-							}}
-							onDelete={() => {
-								setOpenMenuSession(undefined);
-								void onDelete(bot);
-							}}
-							onDuplicate={() => {
-								setOpenMenuSession(undefined);
-								void onDuplicate(bot);
-							}}
-							onOpen={() => {
-								setOpenMenuSession(undefined);
-								onOpenSession(bot.session);
-							}}
-							onOpenPanel={() => {
-								setOpenMenuSession(undefined);
-								onOpenSession(bot.session, true);
-							}}
-							onToggleMenu={() =>
-								setOpenMenuSession((curr) => (curr === bot.session ? undefined : bot.session))
-							}
-							onTogglePin={() => {
-								setOpenMenuSession(undefined);
-								void onTogglePin(bot);
-							}}
-							showSpaceBadge={showSpaceBadge}
-						/>
-					))}
-				</div>
+				{showSpaceGroups ? (
+					<div className={styles.spaceGroups}>
+						{spaceGroups.map((group) => {
+							const expanded = !collapsedSpaces.has(group.key);
+							return (
+								<div className={styles.spaceGroup} data-bots-space-group={group.label} key={group.key}>
+									<button
+										aria-expanded={expanded}
+										className={styles.spaceGroupToggle}
+										onClick={() => toggleSpace(group.key)}
+										type="button"
+									>
+										<span className={styles.spaceGroupChevron}>{expanded ? "▾" : "▸"}</span>
+										<span className={styles.spaceGroupLabel}>{group.label}</span>
+										<span className={styles.spaceGroupCount}>{group.bots.length}</span>
+									</button>
+									{expanded && <div className={styles.botList}>{group.bots.map(renderBotRow)}</div>}
+								</div>
+							);
+						})}
+					</div>
+				) : (
+					<div className={styles.botList}>{data.bots.map(renderBotRow)}</div>
+				)}
 
 				<nav aria-label={t("app")} className={styles.navSection}>
 					<button

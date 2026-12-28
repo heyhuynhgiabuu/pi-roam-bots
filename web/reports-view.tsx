@@ -1,17 +1,22 @@
 import { EmptyState, Heading, Text } from "@earendil-works/elanor-react";
 import type { SelectionRow, SessionId, ThingId } from "@earendil-works/pi-roam/v1";
 import { CalendarMonthIcon, DescriptionIcon, useLinks, useMessages } from "@earendil-works/pi-roam/v1/web";
+import { formatBotStatusSubtitle } from "../bot-status.ts";
 import { messages } from "../messages.ts";
 import { BotMascot } from "./bot-mascot.tsx";
 import type { BotItem } from "./bots-data.ts";
 import styles from "./bots.module.css";
 
-function automationReportLine(summary: Record<string, unknown> | null): string {
-	if (summary === null) return "Scheduled";
-	if (summary.failed === true) return "Last run failed";
-	if (summary.phase === "done") return "Finished";
-	if (summary.phase === "paused") return "Paused";
-	return "Active schedule";
+type ReportTranslator = (
+	key: "autoScheduled" | "autoLastRunFailed" | "autoFinished" | "autoPaused" | "autoActive",
+) => string;
+
+function automationReportLine(summary: Record<string, unknown> | null, t: ReportTranslator): string {
+	if (summary === null) return t("autoScheduled");
+	if (summary.failed === true) return t("autoLastRunFailed");
+	if (summary.phase === "done") return t("autoFinished");
+	if (summary.phase === "paused") return t("autoPaused");
+	return t("autoActive");
 }
 
 export function ReportsView({
@@ -70,7 +75,7 @@ export function ReportsView({
 										<BotMascot avatar={bot.avatar} label={bot.name} size={28} status={bot.status.kind} />
 										<div className={styles.workRowBody}>
 											<div className={styles.workRowTitle}>{bot.name}</div>
-											<Text className={styles.workRowMeta}>{bot.status.subtitle}</Text>
+											<Text className={styles.workRowMeta}>{formatBotStatusSubtitle(bot.status, t)}</Text>
 										</div>
 										{bot.status.badge === "unread" && <span className={styles.badgeDot} />}
 										{bot.status.badge === "failed" && <span className={styles.badgeFailed}>!</span>}
@@ -86,7 +91,7 @@ export function ReportsView({
 							<div className={styles.workList}>
 								{automations.map((row) => {
 									const bot = botsBySession.get(row.parent as SessionId);
-									const line = automationReportLine(row.summary);
+									const line = automationReportLine(row.summary, t);
 									return (
 										<button
 											className={styles.workRow}

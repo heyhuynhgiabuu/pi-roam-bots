@@ -30,7 +30,6 @@ fi
 
 cd "$work"
 export PI_ROAM_BOTS_DIR="$work/.test-bots"
-export WORK_BOTS_VOICE_CONFIG="$work/.nonexistent-voice.json"
 export PI_ROAM_BROWSER_TESTS=1
 
 "$tsc_bin" -p . --noEmit

@@ -40,11 +40,13 @@ export type BotFormProps =
 function MachineSelect({
 	workspace,
 	label,
+	defaultLabel,
 	value,
 	onChange,
 }: {
 	readonly workspace: WorkspaceId;
 	readonly label: string;
+	readonly defaultLabel: string;
 	readonly value: MachineId | "";
 	readonly onChange: (next: MachineId | "") => void;
 }) {
@@ -58,7 +60,7 @@ function MachineSelect({
 				onChange={(event) => onChange(event.target.value as MachineId | "")}
 				value={value}
 			>
-				<option value="">Default (Space default)</option>
+				<option value="">{defaultLabel}</option>
 				{machines.rows.map((row) => (
 					<option key={row.machine} value={row.machine}>
 						{row.name}
@@ -329,6 +331,7 @@ export function BotFormSheet(props: BotFormProps) {
 
 								{effectiveSpace !== undefined && (
 									<MachineSelect
+										defaultLabel={t("machineDefault")}
 										label={t("machineLabel")}
 										onChange={setMachine}
 										value={machine}

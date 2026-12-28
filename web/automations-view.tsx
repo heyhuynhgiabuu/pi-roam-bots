@@ -6,20 +6,25 @@ import { BotMascot } from "./bot-mascot.tsx";
 import type { BotItem } from "./bots-data.ts";
 import styles from "./bots.module.css";
 
-function formatAutomationPhase(summary: Record<string, unknown> | null): string {
+type AutomationTranslator = {
+	(key: "statusFailed" | "autoPaused" | "autoFinished" | "autoDueNow" | "autoScheduled"): string;
+	(key: "autoInMinutes" | "autoInHours" | "autoInDays", count: number): string;
+};
+
+function formatAutomationPhase(summary: Record<string, unknown> | null, t: AutomationTranslator): string {
 	if (summary === null) return "";
-	if (summary.failed === true) return "Failed";
-	if (summary.phase === "paused") return "Paused";
-	if (summary.phase === "done") return "Done";
+	if (summary.failed === true) return t("statusFailed");
+	if (summary.phase === "paused") return t("autoPaused");
+	if (summary.phase === "done") return t("autoFinished");
 	if (typeof summary.nextAt === "number" && summary.nextAt > 0) {
 		const diffMin = Math.max(0, Math.round((summary.nextAt - Date.now()) / 60_000));
-		if (diffMin < 1) return "Due now";
-		if (diffMin < 60) return `In ${diffMin}m`;
+		if (diffMin < 1) return t("autoDueNow");
+		if (diffMin < 60) return t("autoInMinutes", diffMin);
 		const diffH = Math.round(diffMin / 60);
-		if (diffH < 24) return `In ${diffH}h`;
-		return `In ${Math.round(diffH / 24)}d`;
+		if (diffH < 24) return t("autoInHours", diffH);
+		return t("autoInDays", Math.round(diffH / 24));
 	}
-	return "Scheduled";
+	return t("autoScheduled");
 }
 
 export function AutomationsView({
@@ -57,7 +62,7 @@ export function AutomationsView({
 				<div className={styles.workList}>
 					{automations.map((row) => {
 						const bot = botsBySession.get(row.parent as SessionId);
-						const status = formatAutomationPhase(row.summary);
+						const status = formatAutomationPhase(row.summary, t);
 						return (
 							<button
 								className={styles.workRow}

@@ -24,8 +24,21 @@ export type BotStatusKind = "needs-answer" | "working" | "failed" | "unread" | "
 
 export type BotBadgeKind = "question" | "working" | "failed" | "unread" | "none";
 
+export type BotStatusDetail =
+	| { readonly key: "needs-answer"; readonly count: number }
+	| { readonly key: "working"; readonly busyCount: number }
+	| { readonly key: "failed"; readonly reason: string }
+	| { readonly key: "unread" }
+	| { readonly key: "ready" }
+	| { readonly key: "replied-just-now" }
+	| { readonly key: "replied-minutes"; readonly count: number }
+	| { readonly key: "replied-hours"; readonly count: number }
+	| { readonly key: "quiet-yesterday" }
+	| { readonly key: "quiet-days"; readonly count: number };
+
 export type BotStatus = {
 	readonly kind: BotStatusKind;
+	readonly detail: BotStatusDetail;
 	readonly subtitle: string;
 	readonly badge: BotBadgeKind;
 	readonly waitingCount: number;
@@ -47,6 +60,8 @@ export type MascotRenderProps = {
 	readonly follow: boolean;
 	readonly fps: number;
 };
+
+export type VoicePhase = "idle" | "listening" | "thinking" | "speaking";
 
 export const DEFAULT_BOT_SHAPE: ShapeId = "ghost";
 export const DEFAULT_BOT_COLOR: ColorId = "blue";
@@ -94,16 +109,91 @@ export function slugifyBotFolder(name: string): string {
 	return cleaned.length > 0 ? cleaned : "bot";
 }
 
-function formatRelativeAge(timestampMs: number, nowMs: number): string {
+function deriveIdleDetail(timestampMs: number, nowMs: number): BotStatusDetail {
+	if (timestampMs <= 0) return { key: "ready" };
 	const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
-	if (diffSec < 60) return "Replied just now";
+	if (diffSec < 60) return { key: "replied-just-now" };
 	const diffMin = Math.floor(diffSec / 60);
-	if (diffMin < 60) return `Replied ${diffMin}m ago`;
+	if (diffMin < 60) return { key: "replied-minutes", count: diffMin };
 	const diffHours = Math.floor(diffMin / 60);
-	if (diffHours < 24) return `Replied ${diffHours}h ago`;
+	if (diffHours < 24) return { key: "replied-hours", count: diffHours };
 	const diffDays = Math.floor(diffHours / 24);
-	if (diffDays === 1) return "Quiet since yesterday";
-	return `Quiet for ${diffDays}d`;
+	if (diffDays === 1) return { key: "quiet-yesterday" };
+	return { key: "quiet-days", count: diffDays };
+}
+
+function englishSubtitleForDetail(detail: BotStatusDetail): string {
+	switch (detail.key) {
+		case "needs-answer":
+			return detail.count === 1 ? "Needs your answer" : `${detail.count} waiting for you`;
+		case "working":
+			return detail.busyCount > 1 ? `Working (${detail.busyCount} agents)` : "Working…";
+		case "failed":
+			return detail.reason.length > 0 ? detail.reason : "Failed";
+		case "unread":
+			return "New reply";
+		case "ready":
+			return "Ready";
+		case "replied-just-now":
+			return "Replied just now";
+		case "replied-minutes":
+			return `Replied ${detail.count}m ago`;
+		case "replied-hours":
+			return `Replied ${detail.count}h ago`;
+		case "quiet-yesterday":
+			return "Quiet since yesterday";
+		case "quiet-days":
+			return `Quiet for ${detail.count}d`;
+	}
+}
+
+export type BotStatusTranslator = {
+	(
+		key:
+			| "statusNeedsAnswer"
+			| "statusWorking"
+			| "statusFailed"
+			| "statusNewReply"
+			| "statusReady"
+			| "statusRepliedJustNow"
+			| "statusQuietYesterday",
+	): string;
+	(
+		key:
+			| "statusWaitingCount"
+			| "statusWorkingAgents"
+			| "statusRepliedMinutes"
+			| "statusRepliedHours"
+			| "statusQuietDays",
+		count: number,
+	): string;
+};
+
+/** Formats a structured `BotStatus` into the reader's active language using `useMessages(messages).t`. */
+export function formatBotStatusSubtitle(status: Pick<BotStatus, "detail">, t: BotStatusTranslator): string {
+	const { detail } = status;
+	switch (detail.key) {
+		case "needs-answer":
+			return detail.count === 1 ? t("statusNeedsAnswer") : t("statusWaitingCount", detail.count);
+		case "working":
+			return detail.busyCount > 1 ? t("statusWorkingAgents", detail.busyCount) : t("statusWorking");
+		case "failed":
+			return detail.reason.length > 0 ? detail.reason : t("statusFailed");
+		case "unread":
+			return t("statusNewReply");
+		case "ready":
+			return t("statusReady");
+		case "replied-just-now":
+			return t("statusRepliedJustNow");
+		case "replied-minutes":
+			return t("statusRepliedMinutes", detail.count);
+		case "replied-hours":
+			return t("statusRepliedHours", detail.count);
+		case "quiet-yesterday":
+			return t("statusQuietYesterday");
+		case "quiet-days":
+			return t("statusQuietDays", detail.count);
+	}
 }
 
 export function deriveBotStatus(
@@ -120,9 +210,11 @@ export function deriveBotStatus(
 	const readAt = typeof session?.marks["pi.sessions.read-at"] === "number" ? session.marks["pi.sessions.read-at"] : 0;
 
 	if (waitingCount > 0) {
+		const detail: BotStatusDetail = { key: "needs-answer", count: waitingCount };
 		return {
 			kind: "needs-answer",
-			subtitle: waitingCount === 1 ? "Needs your answer" : `${waitingCount} waiting for you`,
+			detail,
+			subtitle: englishSubtitleForDetail(detail),
 			badge: "question",
 			waitingCount,
 			answeredAt,
@@ -131,9 +223,11 @@ export function deriveBotStatus(
 	}
 
 	if (run === "busy" || session?.attention === "working") {
+		const detail: BotStatusDetail = { key: "working", busyCount: busy };
 		return {
 			kind: "working",
-			subtitle: busy > 1 ? `Working (${busy} agents)` : "Working…",
+			detail,
+			subtitle: englishSubtitleForDetail(detail),
 			badge: "working",
 			waitingCount: 0,
 			answeredAt,
@@ -142,9 +236,11 @@ export function deriveBotStatus(
 	}
 
 	if (run === "failed" || session?.attention === "failed") {
+		const detail: BotStatusDetail = { key: "failed", reason };
 		return {
 			kind: "failed",
-			subtitle: reason.length > 0 ? reason : "Failed",
+			detail,
+			subtitle: englishSubtitleForDetail(detail),
 			badge: "failed",
 			waitingCount: 0,
 			answeredAt,
@@ -154,9 +250,11 @@ export function deriveBotStatus(
 
 	// Matches Pi Roam's native ReadAt rule: no stored ReadAt (0) is never unread; unread only when readAt < answeredAt.
 	if (answeredAt > 0 && readAt > 0 && readAt < answeredAt) {
+		const detail: BotStatusDetail = { key: "unread" };
 		return {
 			kind: "unread",
-			subtitle: "New reply",
+			detail,
+			subtitle: englishSubtitleForDetail(detail),
 			badge: "unread",
 			waitingCount: 0,
 			answeredAt,
@@ -164,9 +262,11 @@ export function deriveBotStatus(
 		};
 	}
 
+	const detail = deriveIdleDetail(answeredAt, nowMs);
 	return {
 		kind: "idle",
-		subtitle: answeredAt > 0 ? formatRelativeAge(answeredAt, nowMs) : "Ready",
+		detail,
+		subtitle: englishSubtitleForDetail(detail),
 		badge: "none",
 		waitingCount: 0,
 		answeredAt,
@@ -227,6 +327,53 @@ export function mascotPropsForState(
 				expression: profile.expression,
 				frozenAt: engaged ? undefined : 0,
 				follow: engaged,
+				fps: 30,
+			};
+	}
+}
+
+/**
+ * Maps a live Voice phase (from optional `work.voice` bridge) to strictly valid `@meowsora/bloub-core` props.
+ */
+export function voicePhaseToMascotProps(
+	phase: VoicePhase,
+	avatar: Pick<BotAvatar, "expression">,
+	opts?: { readonly reducedMotion?: boolean; readonly coarsePointer?: boolean },
+): MascotRenderProps {
+	const reduced = opts?.reducedMotion === true;
+	const coarse = opts?.coarsePointer === true;
+
+	switch (phase) {
+		case "listening":
+			return {
+				state: "wide",
+				expression: "attentive",
+				frozenAt: reduced ? POSES.wide : undefined,
+				follow: false,
+				fps: 24,
+			};
+		case "thinking":
+			return {
+				state: "thinking",
+				expression: "curious",
+				frozenAt: reduced ? POSES.thinking : undefined,
+				follow: false,
+				fps: 24,
+			};
+		case "speaking":
+			return {
+				state: "play",
+				expression: "happy",
+				frozenAt: reduced ? POSES.play : undefined,
+				follow: false,
+				fps: 24,
+			};
+		case "idle":
+			return {
+				state: "idle",
+				expression: avatar.expression,
+				frozenAt: reduced || coarse ? 0 : undefined,
+				follow: !reduced && !coarse,
 				fps: 30,
 			};
 	}

@@ -24,6 +24,12 @@ export type BotItem = {
 	readonly status: BotStatus;
 };
 
+export type BotSpaceGroup = {
+	readonly key: WorkspaceId;
+	readonly label: string;
+	readonly bots: readonly BotItem[];
+};
+
 export type OtherChatItem = {
 	readonly session: SessionId;
 	readonly parentWorkspace: WorkspaceId;
@@ -45,3 +51,58 @@ export type BotsData = {
 	readonly automationsAvailable: boolean;
 	readonly inbox: BotsInbox;
 };
+
+const SHARED_GROUP_KEY = "__shared__" as WorkspaceId;
+
+/**
+ * Groups bots cleanly by their parent Space while preserving each group's internal sort order.
+ * Personal/Pi-root Space sorts first, followed by the user's default Space (if distinct), then named Spaces alphabetically,
+ * and unnamed directly-shared bots collapsed into a single shared group.
+ */
+export function groupBotsBySpace(
+	bots: readonly BotItem[],
+	options: {
+		readonly piWorkspace: WorkspaceId | undefined;
+		readonly defaultTargetWorkspace: WorkspaceId | undefined;
+		readonly myBotsLabel: string;
+		readonly sharedBotsLabel: string;
+	},
+): readonly BotSpaceGroup[] {
+	if (bots.length === 0) return [];
+	const bySpace = new Map<WorkspaceId, BotItem[]>();
+	for (const bot of bots) {
+		const isPi = options.piWorkspace !== undefined && bot.parentWorkspace === options.piWorkspace;
+		const isDefault =
+			options.defaultTargetWorkspace !== undefined && bot.parentWorkspace === options.defaultTargetWorkspace;
+		const key = bot.spaceName.length === 0 && !isPi && !isDefault ? SHARED_GROUP_KEY : bot.parentWorkspace;
+		const bucket = bySpace.get(key);
+		if (bucket !== undefined) {
+			bucket.push(bot);
+		} else {
+			bySpace.set(key, [bot]);
+		}
+	}
+
+	const groups: Array<{
+		readonly key: WorkspaceId;
+		readonly label: string;
+		readonly rank: number;
+		readonly bots: readonly BotItem[];
+	}> = [];
+
+	for (const [key, spaceBots] of bySpace) {
+		if (key === SHARED_GROUP_KEY) {
+			groups.push({ key, label: options.sharedBotsLabel, rank: 3, bots: spaceBots });
+			continue;
+		}
+		const rawName = spaceBots[0]?.spaceName ?? "";
+		const isPi = options.piWorkspace !== undefined && key === options.piWorkspace;
+		const isDefault = options.defaultTargetWorkspace !== undefined && key === options.defaultTargetWorkspace;
+		const label = rawName.length > 0 ? rawName : options.myBotsLabel;
+		const rank = isPi ? 0 : isDefault ? 1 : 2;
+		groups.push({ key, label, rank, bots: spaceBots });
+	}
+
+	groups.sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label));
+	return groups.map(({ key, label, bots: spaceBots }) => ({ key, label, bots: spaceBots }));
+}

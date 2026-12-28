@@ -36,7 +36,6 @@ import {
 	BotPinned,
 	BotProfileKind,
 	BotsApp,
-	BotVoice,
 	MAX_MEMORY_BYTES,
 	PersonMemoryNotes,
 } from "../contract.ts";
@@ -434,7 +433,7 @@ describe("work.bots server", () => {
 		}
 	});
 
-	it("supports real owner-created multi-user Spaces, clean brain duplication, tri-state BotPinned, validated BotVoice, bounded forget, and fail-closed personal memory privacy", async () => {
+	it("supports real owner-created multi-user Spaces, clean brain duplication, tri-state BotPinned, Memory v2 (about/replaceId/update), bounded forget, and fail-closed personal memory privacy", async () => {
 		server = await testServer({ plugins: [ROOT] }, context);
 		const owner = await machineOwner(server, context);
 		const pi = await server.host.root(async (ctx) => (await ctx.get(Things, {})).pi({}, ctx), context);
@@ -511,7 +510,6 @@ describe("work.bots server", () => {
 						role: "Thực đơn gia đình",
 						targetWorkspace: wifeSpace,
 						isolateBrain: true,
-						voiceId: "NgocHuyen",
 					},
 					ctx,
 				);
@@ -584,14 +582,68 @@ describe("work.bots server", () => {
 				assert.equal(bundle.personalNotes.length, 0, "Owner must NEVER exfiltrate Wife's personalNotes via promptBundle()");
 			});
 
-			// Cross-device BotVoice sync + unsafe voice validation
+			// Memory v2: in-place update(), secret-guard on update(), replaceId validation, about validation, and viewer RBAC
+			const wifeViewer = await invitedPerson(server, { name: "WifeViewer", in: [wifeBot.session], role: "viewer" }, context);
 			await as(wife, async (ctx) => {
-				const voice = await ctx.get(BotVoice, { session: wifeBot.session });
-				assert.equal(await until(voice.voiceId, (v) => v === "NgocHuyen", within("initial voice", ctx)), "NgocHuyen");
-				assert.equal(await until(voice.canEdit, (v) => v === true, within("voice canEdit", ctx)), true);
-				await assert.rejects(() => voice.set({ voiceId: "../bad voice!" }, ctx), /invalid voice/i);
-				await voice.set({ voiceId: "Vinh" }, ctx);
-				assert.equal(await until(voice.voiceId, (v) => v === "Vinh", within("updated voice", ctx)), "Vinh");
+				const bm = await ctx.get(BotMemoryNotes, { session: wifeBot.session });
+				const createdNote = await bm.add({ text: "Thích cà phê sữa đá", about: "vợ" }, ctx);
+				assert.equal(createdNote.byName, "Vợ", "about should match known member case-insensitively and store canonical name");
+
+				// Spoofed unknown `about` must resolve to empty byName
+				const spoofedNote = await bm.add({ text: "Thích trà đào", about: "FakeAdmin" }, ctx);
+				assert.equal(spoofedNote.byName, "", "unknown about name must not be stored");
+
+				// In-place update() preserves id, enforces secret-guard, and rejects missing id
+				const updated = await bm.update({ id: createdNote.id, text: "Thích bạc xỉu ít ngọt", until: "2027-06-01" }, ctx);
+				assert.equal(updated.id, createdNote.id);
+				assert.equal(updated.text, "Thích bạc xỉu ít ngọt");
+				assert.equal(updated.until, "2027-06-01");
+
+				await assert.rejects(
+					() => bm.update({ id: createdNote.id, text: "PIN: 9988" }, ctx),
+					/secret|pin/i,
+				);
+				await assert.rejects(
+					() => bm.update({ id: "missing-note-id", text: "Nope" }, ctx),
+					/not found/i,
+				);
+
+				// replaceId via add() updates in place, preserves byName on unmatched about, clears byName on explicit empty about, and rejects unknown id
+				const replaced = await bm.add({ text: "Thích trà sữa ít đường", replaceId: spoofedNote.id, about: "Vợ" }, ctx);
+				assert.equal(replaced.id, spoofedNote.id);
+				assert.equal(replaced.text, "Thích trà sữa ít đường");
+				assert.equal(replaced.byName, "Vợ");
+
+				const unmatchedKeep = await bm.add(
+					{ text: "Thích trà sữa không đá", replaceId: spoofedNote.id, about: "UnknownSpoof" },
+					ctx,
+				);
+				assert.equal(unmatchedKeep.id, spoofedNote.id);
+				assert.equal(unmatchedKeep.byName, "Vợ", "unmatched about during replaceId must preserve existing byName");
+
+				const explicitClear = await bm.add(
+					{ text: "Thích trà sữa ít đá", replaceId: spoofedNote.id, about: "" },
+					ctx,
+				);
+				assert.equal(explicitClear.id, spoofedNote.id);
+				assert.equal(explicitClear.byName, "", "explicit empty about during replaceId clears byName");
+
+				await assert.rejects(
+					() => bm.add({ text: "Bad replace", replaceId: "nonexistent-id" }, ctx),
+					/not found/i,
+				);
+
+				// Cleanup extra notes so counts below stay deterministic
+				await bm.forget({ id: createdNote.id }, ctx);
+				await bm.forget({ id: spoofedNote.id }, ctx);
+			});
+
+			await as(wifeViewer, async (ctx) => {
+				const bm = await ctx.get(BotMemoryNotes, { session: wifeBot.session });
+				await assert.rejects(
+					() => bm.update({ id: "any", text: "viewer tamper" }, ctx),
+					/not allowed|forbidden/i,
+				);
 			});
 
 			// Wife creates a legacy-pinned shared bot in Gia đình -> tri-state BotPinned allows independent unpin without mutating profile!
@@ -635,15 +687,32 @@ describe("work.bots server", () => {
 			});
 
 			// Shared Family bot MUST NEVER inject either spouse's personal profile!
+			// Also test cross-session Memory v2 isolation: wifeBot cannot update/replaceId a REAL note owned by familyBot.
 			await as(wife, async (ctx) => {
 				const bm = await ctx.get(BotMemoryNotes, { session: familyBot.session });
-				await bm.add({ text: "Cuối tuần đi Đà Lạt" }, ctx);
+				const familyNote = await bm.add({ text: "Cuối tuần đi Đà Lạt" }, ctx);
 				const bundle = await bm.promptBundle({}, ctx);
 				assert.equal(bundle.isShared, true, "Gia đình bot must be detected as shared");
 				assert.equal(bundle.personalNotes.length, 0, "Shared bot must NEVER inject personal profile notes");
+
+				const wifeBm = await ctx.get(BotMemoryNotes, { session: wifeBot.session });
+				await assert.rejects(
+					() => wifeBm.update({ id: familyNote.id, text: "Cross-session tamper" }, ctx),
+					/not found/i,
+				);
+				await assert.rejects(
+					() => wifeBm.add({ text: "Cross-session replace tamper", replaceId: familyNote.id }, ctx),
+					/not found/i,
+				);
+				const afterCrossAttempt = await bm.promptBundle({}, ctx);
+				assert.equal(
+					afterCrossAttempt.botNotes.find((n) => n.id === familyNote.id)?.text,
+					"Cuối tuần đi Đà Lạt",
+					"cross-session update/replaceId attempt must leave target note intact",
+				);
 			});
 
-			// Duplicating Wife's bot stays in Vợ, copies voice + clean brain, and deleting it purges orphaned SQLite memories!
+			// Duplicating Wife's bot stays in Vợ, preserves SQLite BotMeta compatibility, and deleting it purges orphaned SQLite memories!
 			const dup = await as(wife, async (ctx) => {
 				const creator = await ctx.get(BotCreator, {});
 				return creator.duplicateBot({ session: wifeBot.session, name: "Bếp Nhà 2" }, ctx);
@@ -651,8 +720,6 @@ describe("work.bots server", () => {
 			await as(wife, async (ctx) => {
 				const bm = await ctx.get(BotMemoryNotes, { session: dup.session });
 				await bm.add({ text: "Temp note before delete" }, ctx);
-				const voice = await ctx.get(BotVoice, { session: dup.session });
-				assert.equal(await until(voice.voiceId, (v) => v === "Vinh", within("copied voice", ctx)), "Vinh");
 
 				const parentWs = await ctx.get(Workspace, { workspace: wifeSpace });
 				const move = withTicks(parentWs, "move")!;

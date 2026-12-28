@@ -2,6 +2,7 @@ import { Button, Text } from "@earendil-works/elanor-react";
 import { idOf, type SelectionRow, type SessionId, type ThingId, uuidv7 } from "@earendil-works/pi-roam/v1";
 import { AgentConversation, AgentKind } from "@earendil-works/pi-roam/v1/sessions";
 import {
+	CloseIcon,
 	DockToRightIcon,
 	ErrorLine,
 	useAction,
@@ -12,43 +13,113 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { TitleBarItem, TitleBarTitle } from "@earendil-works/pi-roam/v1/web/chrome";
 import { SessionFrame } from "@earendil-works/pi-roam/v1/web/coding";
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { formatBotStatusSubtitle, voicePhaseToMascotProps } from "../bot-status.ts";
 import { defaultStartersForBot } from "../bot-templates.ts";
+import { BotMemoryNotes, type MemoryNote } from "../contract.ts";
 import { messages } from "../messages.ts";
-import { extractLiveAssistantSnapshot, type VoicePhase, voicePhaseToMascotProps } from "../voice-helpers.ts";
 import { BotMascot, useMediaFlag } from "./bot-mascot.tsx";
 import { BotPanel } from "./bot-panel.tsx";
 import type { BotItem } from "./bots-data.ts";
 import styles from "./bots.module.css";
-import { type ComposerVoicePhase, voiceEngineRegistry } from "./voice-engine.ts";
-import { VoicePickerModal } from "./voice-picker-modal.tsx";
-import { useAudioInputs, useVoicePreferences, useVoiceStatus } from "./voice-prefs.ts";
+import { mapVoicePhaseToMascotPhase, useExternalVoicePhase } from "./voice-bridge.ts";
 
 const AGENT_MAIN_READ = ["main"] as const;
 const CONV_VIEW_READ = ["view"] as const;
-
-function toMascotVoicePhase(phase: ComposerVoicePhase): VoicePhase {
-	switch (phase) {
-		case "listening":
-		case "hearing":
-		case "transcribing":
-			return "listening";
-		case "thinking":
-		case "working":
-			return "thinking";
-		case "speaking":
-			return "speaking";
-		default:
-			return "idle";
-	}
-}
+const MEMORY_TOAST_READ = ["notes", "canEdit"] as const;
+const MEMORY_TOAST_MS = 5_000;
 
 function isEmptyConversationView(view: unknown): boolean {
 	if (view === null || typeof view !== "object") return false;
-	const entries = (view as { readonly entries?: unknown }).entries;
-	if (!Array.isArray(entries) || entries.length > 0) return false;
-	const snap = extractLiveAssistantSnapshot(view);
-	return !snap.busy && snap.live === undefined && snap.committed.length === 0 && snap.committedUsers.length === 0;
+	const candidate = view as {
+		readonly entries?: unknown;
+		readonly docs?: Readonly<
+			Record<
+				string,
+				{
+					readonly run?: unknown;
+					readonly generation?: { readonly message?: { readonly role?: unknown } };
+				}
+			>
+		>;
+	};
+	if (!Array.isArray(candidate.entries) || candidate.entries.length > 0) return false;
+	const liveDoc = candidate.docs?.["pi.live"];
+	if (liveDoc?.run) return false;
+	if (liveDoc?.generation?.message?.role === "assistant") return false;
+	return true;
+}
+
+function BotMemoryToast({ session }: { readonly session: SessionId }) {
+	const { t } = useMessages(messages);
+	const hold = useHeld(BotMemoryNotes, { session }, MEMORY_TOAST_READ);
+	const action = useAction();
+	const knownIdsRef = useRef<Set<string> | null>(null);
+	const [toast, setToast] = useState<MemoryNote | undefined>(undefined);
+
+	const notes = hold.kind === "ready" ? hold.held.data.notes : undefined;
+	const canEdit = hold.kind === "ready" ? hold.held.data.canEdit : false;
+	const memoryApi = hold.kind === "ready" ? hold.held.plain : undefined;
+
+	useEffect(() => {
+		if (notes === undefined) return;
+		const currentIds = new Set(notes.map((note) => note.id));
+		if (knownIdsRef.current === null) {
+			knownIdsRef.current = currentIds;
+			return;
+		}
+		const arrived = notes.filter((note) => !knownIdsRef.current!.has(note.id));
+		knownIdsRef.current = currentIds;
+		if (arrived.length > 0) {
+			setToast(arrived.at(-1));
+			return;
+		}
+		setToast((current) => (current !== undefined && currentIds.has(current.id) ? current : undefined));
+	}, [notes]);
+
+	useEffect(() => {
+		if (toast === undefined) return;
+		const timer = window.setTimeout(() => setToast(undefined), MEMORY_TOAST_MS);
+		return () => window.clearTimeout(timer);
+	}, [toast?.id]);
+
+	if (toast === undefined) return null;
+
+	const undo = async () => {
+		if (memoryApi === undefined || !canEdit) return;
+		const targetId = toast.id;
+		const res = await action.run((ctx) => memoryApi.forget({ id: targetId }, ctx));
+		if (res.kind === "done") {
+			setToast((current) => (current?.id === targetId ? undefined : current));
+		}
+	};
+
+	return (
+		<div aria-live="polite" className={styles.memoryToast} data-bots-memory-toast="" role="status">
+			<span className={styles.memoryToastText}>{t("memoryToast", toast.text)}</span>
+			<div className={styles.memoryToastActions}>
+				{canEdit && (
+					<button
+						className={styles.memoryToastUndo}
+						data-bots-memory-toast-undo=""
+						disabled={action.pending}
+						onClick={() => void undo()}
+						type="button"
+					>
+						{t("undo")}
+					</button>
+				)}
+				<button
+					aria-label={t("close")}
+					className={styles.memoryToastClose}
+					onClick={() => setToast(undefined)}
+					type="button"
+				>
+					<CloseIcon />
+				</button>
+			</div>
+		</div>
+	);
 }
 
 function BotWelcomeOverlay({
@@ -154,26 +225,21 @@ export function BotSessionView({
 	readonly onDelete: (bot: BotItem) => Promise<void>;
 }) {
 	const { t } = useMessages(messages);
-	const { prefs, updatePrefs } = useVoicePreferences(session);
-	const voiceStatus = useVoiceStatus();
-	const { devices: audioInputs } = useAudioInputs();
-	const [pickerOpen, setPickerOpen] = useState(false);
-
-	const activeVoicePhase = useSyncExternalStore(
-		voiceEngineRegistry.subscribe,
-		() => voiceEngineRegistry.findRunningForSession(session)?.phase,
-	);
+	const rawVoicePhase = useExternalVoicePhase(session);
+	const mappedVoicePhase = mapVoicePhaseToMascotPhase(rawVoicePhase);
+	const voiceActive = mappedVoicePhase !== "idle";
 	const reducedMotion = useMediaFlag("(prefers-reduced-motion: reduce)");
 	const coarsePointer = useMediaFlag("(pointer: coarse)");
 	const mascotVoiceMotion =
-		bot !== undefined && activeVoicePhase !== undefined
-			? voicePhaseToMascotProps(toMascotVoicePhase(activeVoicePhase), bot.avatar, {
+		bot !== undefined && voiceActive
+			? voicePhaseToMascotProps(mappedVoicePhase, bot.avatar, {
 					reducedMotion,
 					coarsePointer,
 				})
 			: undefined;
 
 	const botName = bot?.name ?? sessionName;
+	const botSubtitle = bot !== undefined ? bot.role || formatBotStatusSubtitle(bot.status, t) : t("otherChats");
 
 	return (
 		<div className={styles.botViewRoot} data-bots-session-active="">
@@ -232,9 +298,7 @@ export function BotSessionView({
 						)}
 						<span className={styles.botHeaderInfo}>
 							<span className={styles.botHeaderName}>{botName}</span>
-							<span className={styles.botHeaderRole}>
-								{bot ? bot.role || bot.status.subtitle : t("otherChats")}
-							</span>
+							<span className={styles.botHeaderRole}>{botSubtitle}</span>
 						</span>
 					</button>
 					<div className={styles.botHeaderActions}>
@@ -263,19 +327,19 @@ export function BotSessionView({
 					<div className={styles.sessionFrameInner}>
 						<SessionFrame key={session} session={session} />
 					</div>
+					{bot !== undefined && <BotMemoryToast key={`toast:${session}`} session={session} />}
 					{bot !== undefined && (
 						<BotWelcomeOverlay
 							bot={bot}
 							key={`welcome:${session}`}
 							session={session}
-							voiceActive={activeVoicePhase !== undefined}
+							voiceActive={voiceActive}
 						/>
 					)}
 				</div>
 
 				{bot !== undefined && panelOpen && (
 					<BotPanel
-						audioInputs={audioInputs}
 						automations={automations}
 						bot={bot}
 						developerMode={developerMode}
@@ -286,26 +350,10 @@ export function BotSessionView({
 						onDelete={onDelete}
 						onDuplicate={onDuplicate}
 						onOpenSettings={onOpenSettings}
-						onOpenVoicePicker={() => setPickerOpen(true)}
 						onTogglePin={onTogglePin}
-						onUpdateVoicePrefs={updatePrefs}
-						voicePrefs={prefs}
-						voiceStatus={voiceStatus}
 					/>
 				)}
 			</div>
-
-			{pickerOpen && (
-				<VoicePickerModal
-					botName={botName}
-					currentVoice={prefs.voiceId}
-					lang={prefs.lang}
-					onClose={() => setPickerOpen(false)}
-					onSelect={(voiceId) => updatePrefs({ voiceId })}
-					status={voiceStatus}
-					volume={prefs.volume}
-				/>
-			)}
 		</div>
 	);
 }

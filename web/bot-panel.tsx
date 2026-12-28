@@ -23,6 +23,7 @@ import {
 	SettingsIcon,
 	SheetFrame,
 	useAction,
+	useComponent,
 	useHeld,
 	useLinks,
 	useMessages,
@@ -33,6 +34,7 @@ import {
 import { ModelPicker, useSessionModels } from "@earendil-works/pi-roam/v1/web/providers";
 import type { ExpressionId, ShapeId } from "@meowsora/bloub-core";
 import { useEffect, useMemo, useState } from "react";
+import { formatBotStatusSubtitle } from "../bot-status.ts";
 import {
 	BotCreator,
 	BotMemory,
@@ -47,8 +49,7 @@ import { AvatarPicker } from "./avatar-picker.tsx";
 import { BotMascot } from "./bot-mascot.tsx";
 import type { BotItem } from "./bots-data.ts";
 import styles from "./bots.module.css";
-import type { AudioInputDevice, VoicePreferences, VoiceStatus } from "./voice-prefs.ts";
-import { VoicePreferencesFields } from "./voice-settings.tsx";
+import { SESSION_VOICE_SETTINGS_TOKEN } from "./voice-bridge.ts";
 
 const PROFILE_READ = ["shape", "color", "expression", "role", "pinned"] as const;
 const INST_READ = ["text"] as const;
@@ -56,6 +57,7 @@ const AGENT_READ = ["main", "model", "settings"] as const;
 const AGENT_MAIN_READ = ["main"] as const;
 const MEMORY_NOTES_READ = ["notes", "usePersonalProfile", "canEdit"] as const;
 const NO_READ = [] as const;
+const MAX_BOT_NAME_CHARS = 80;
 
 type PanelTab = "identity" | "memory" | "manage";
 
@@ -67,11 +69,6 @@ export type BotPanelProps = {
 	readonly automations: readonly SelectionRow<ThingId>[];
 	readonly narrow: boolean;
 	readonly developerMode: boolean;
-	readonly voicePrefs: VoicePreferences;
-	readonly voiceStatus: VoiceStatus | undefined;
-	readonly audioInputs: readonly AudioInputDevice[];
-	readonly onUpdateVoicePrefs: (patch: Partial<VoicePreferences>) => void;
-	readonly onOpenVoicePicker: () => void;
 	readonly onClose: () => void;
 	readonly onOpenSettings: () => void;
 	readonly onTogglePin: (bot: BotItem) => Promise<void>;
@@ -376,14 +373,17 @@ function ConsumerMemoryTab({
 	const hold = useHeld(BotMemoryNotes, { session }, MEMORY_NOTES_READ);
 	const memoryApi = hold.kind === "ready" ? hold.held.plain : undefined;
 	const action = useAction();
+	const statusAction = useAction();
 	const [draft, setDraft] = useState("");
+	const [editingId, setEditingId] = useState<string | undefined>(undefined);
+	const [editingText, setEditingText] = useState("");
 	const [showLegacy, setShowLegacy] = useState(false);
 	const [privacyStatus, setPrivacyStatus] = useState<{ readonly isShared: boolean } | undefined>(undefined);
 
 	useEffect(() => {
 		if (memoryApi === undefined) return;
 		let active = true;
-		void action.overlap((ctx) => memoryApi.status({}, ctx)).then((res) => {
+		void statusAction.overlap((ctx) => memoryApi.status({}, ctx)).then((res) => {
 			if (active && res.kind === "done") {
 				setPrivacyStatus({ isShared: res.value.isShared });
 			}
@@ -391,7 +391,7 @@ function ConsumerMemoryTab({
 		return () => {
 			active = false;
 		};
-	}, [memoryApi, session, action.overlap]);
+	}, [memoryApi, session, statusAction.overlap]);
 
 	const notes = hold.kind === "ready" ? hold.held.data.notes : [];
 	const usePersonalProfile = hold.kind === "ready" ? hold.held.data.usePersonalProfile : true;
@@ -406,8 +406,32 @@ function ConsumerMemoryTab({
 		if (res.kind === "done") setDraft("");
 	};
 
+	const startEditing = (id: string, text: string) => {
+		if (!canEdit) return;
+		setEditingId(id);
+		setEditingText(text);
+	};
+
+	const cancelEditing = () => {
+		setEditingId(undefined);
+		setEditingText("");
+	};
+
+	const saveEdit = async () => {
+		if (editingId === undefined || memoryApi === undefined || !canEdit) return;
+		const text = editingText.trim();
+		if (text.length === 0) return;
+		const targetId = editingId;
+		const res = await action.run((ctx) => memoryApi.update({ id: targetId, text }, ctx));
+		if (res.kind === "done") {
+			setEditingId(undefined);
+			setEditingText("");
+		}
+	};
+
 	const forgetNote = async (id: string) => {
 		if (memoryApi === undefined || !canEdit) return;
+		if (editingId === id) cancelEditing();
 		await action.run((ctx) => memoryApi.forget({ id }, ctx));
 	};
 
@@ -452,30 +476,90 @@ function ConsumerMemoryTab({
 				<Text className={styles.panelHint}>{t("memoryEmpty")}</Text>
 			) : (
 				<ul className={styles.memoryList}>
-					{notes.map((note) => (
-						<li className={styles.memoryChip} key={note.id}>
-							<span className={styles.memoryChipBody}>
-								<span className={styles.memoryChipText}>{note.text}</span>
-								{(note.byName || note.until) && (
-									<span className={styles.memoryChipMeta}>
-										{[note.byName, note.until ? `→ ${note.until}` : ""].filter(Boolean).join(" · ")}
-									</span>
+					{notes.map((note) => {
+						const isEditing = canEdit && editingId === note.id;
+						const metaLine = [note.byName, note.until ? `→ ${note.until}` : ""].filter(Boolean).join(" · ");
+						return (
+							<li className={styles.memoryChip} data-bots-memory-note={note.id} key={note.id}>
+								{isEditing ? (
+									<form
+										className={styles.memoryEditForm}
+										onSubmit={(event) => {
+											event.preventDefault();
+											void saveEdit();
+										}}
+									>
+										<Input
+											data-bots-memory-edit-input=""
+											maxLength={MAX_MEMORY_NOTE_CHARS}
+											onKeyDown={(event) => {
+												if (event.key === "Escape") {
+													event.stopPropagation();
+													cancelEditing();
+												}
+											}}
+											onValueChange={setEditingText}
+											value={editingText}
+										/>
+										<div className={styles.memoryEditActions}>
+											<Button
+												density="compact"
+												disabled={action.pending}
+												hierarchy="tertiary"
+												onClick={cancelEditing}
+												type="button"
+											>
+												{t("cancel")}
+											</Button>
+											<Button
+												density="compact"
+												disabled={action.pending || editingText.trim().length === 0}
+												hierarchy="primary"
+												pending={action.pending}
+												type="submit"
+											>
+												{t("save")}
+											</Button>
+										</div>
+									</form>
+								) : (
+									<>
+										{canEdit ? (
+											<button
+												aria-label={t("memoryEdit")}
+												className={styles.memoryChipTrigger}
+												data-bots-memory-edit=""
+												disabled={action.pending}
+												onClick={() => startEditing(note.id, note.text)}
+												title={t("memoryEdit")}
+												type="button"
+											>
+												<span className={styles.memoryChipText}>{note.text}</span>
+												{metaLine.length > 0 && <span className={styles.memoryChipMeta}>{metaLine}</span>}
+											</button>
+										) : (
+											<span className={styles.memoryChipBody}>
+												<span className={styles.memoryChipText}>{note.text}</span>
+												{metaLine.length > 0 && <span className={styles.memoryChipMeta}>{metaLine}</span>}
+											</span>
+										)}
+										{canEdit && (
+											<button
+												aria-label={t("memoryDelete")}
+												className={styles.memoryRemoveBtn}
+												disabled={action.pending}
+												onClick={() => void forgetNote(note.id)}
+												title={t("memoryDelete")}
+												type="button"
+											>
+												<CloseIcon />
+											</button>
+										)}
+									</>
 								)}
-							</span>
-							{canEdit && (
-								<button
-									aria-label={t("memoryDelete")}
-									className={styles.memoryRemoveBtn}
-									disabled={action.pending}
-									onClick={() => void forgetNote(note.id)}
-									title={t("memoryDelete")}
-									type="button"
-								>
-									<CloseIcon />
-								</button>
-							)}
-						</li>
-					))}
+							</li>
+						);
+					})}
 				</ul>
 			)}
 
@@ -558,11 +642,6 @@ export function BotPanel({
 	automations,
 	narrow,
 	developerMode,
-	voicePrefs,
-	voiceStatus,
-	audioInputs,
-	onUpdateVoicePrefs,
-	onOpenVoicePicker,
 	onClose,
 	onOpenSettings,
 	onTogglePin,
@@ -572,30 +651,51 @@ export function BotPanel({
 }: BotPanelProps) {
 	const { t } = useMessages(messages);
 	const links = useLinks();
+	const SessionVoiceSettings = useComponent(SESSION_VOICE_SETTINGS_TOKEN);
 	const [tab, setTab] = useState<PanelTab>("identity");
+	const [name, setName] = useState(bot.name);
 	const [shape, setShape] = useState<ShapeId>(bot.avatar.shape);
 	const [color, setColor] = useState(bot.avatar.color);
 	const [expression, setExpression] = useState<ExpressionId>(bot.avatar.expression);
 	const [role, setRole] = useState(bot.role);
+	const [nameError, setNameError] = useState<string | undefined>(undefined);
 	const [savedIdentity, setSavedIdentity] = useState(false);
 	const [showAvatarPicker, setShowAvatarPicker] = useState(false);
+	const [showConsumerAdvanced, setShowConsumerAdvanced] = useState(false);
 	const [shareOpen, setShareOpen] = useState(false);
 	const [confirmingDelete, setConfirmingDelete] = useState(false);
 	const [busyAction, setBusyAction] = useState(false);
 	const [actionError, setActionError] = useState<string>();
 
+	useEffect(() => {
+		setName(bot.name);
+	}, [bot.name]);
+
 	const profileHold = useThing(BotProfileKind, bot.session, bot.profileId, PROFILE_READ);
 	const sessionWsHold = useWorkspace(bot.session, NO_READ);
 	const editProfile = profileHold.kind === "ready" ? profileHold.held.can.edit : undefined;
+	const renameWs = sessionWsHold.kind === "ready" ? sessionWsHold.held.can.rename : undefined;
 	const canShare = sessionWsHold.kind === "ready" && sessionWsHold.held.can.share !== undefined;
+	const canSaveIdentity = editProfile !== undefined || renameWs !== undefined;
 	const action = useAction();
 
 	const saveIdentity = async () => {
-		if (editProfile === undefined) return;
+		if (!canSaveIdentity) return;
 		setSavedIdentity(false);
-		const res = await action.run((ctx) =>
-			editProfile.update({ shape, color, expression, role: role.trim() }, ctx),
-		);
+		setNameError(undefined);
+		const trimmedName = name.trim();
+		if (renameWs !== undefined && trimmedName.length === 0) {
+			setNameError(t("nameRequired"));
+			return;
+		}
+		const res = await action.run(async (ctx) => {
+			if (renameWs !== undefined && trimmedName !== bot.name) {
+				await renameWs.setName({ name: trimmedName }, ctx);
+			}
+			if (editProfile !== undefined) {
+				await editProfile.update({ shape, color, expression, role: role.trim() }, ctx);
+			}
+		});
 		if (res.kind === "done") setSavedIdentity(true);
 	};
 
@@ -610,6 +710,8 @@ export function BotPanel({
 			setBusyAction(false);
 		}
 	};
+
+	const statusSubtitle = formatBotStatusSubtitle(bot.status, t);
 
 	const tabsBar = (
 		<div className={styles.panelTabs} role="tablist">
@@ -633,26 +735,44 @@ export function BotPanel({
 			{tab === "identity" && (
 				<div className={styles.panelSection}>
 					<div className={styles.formPreview}>
-						<BotMascot activeHeader avatar={{ shape, color, expression }} label={bot.name} size={56} />
+						<BotMascot
+							activeHeader
+							avatar={{ shape, color, expression }}
+							label={name.trim() || bot.name}
+							size={56}
+						/>
 						<div className={styles.formPreviewText}>
-							<Text className={styles.formPreviewName}>{bot.name}</Text>
-							<Text className={styles.formPreviewRole}>{role.trim() || bot.status.subtitle}</Text>
+							<Text className={styles.formPreviewName}>{name.trim() || bot.name}</Text>
+							<Text className={styles.formPreviewRole}>{role.trim() || statusSubtitle}</Text>
 						</div>
 					</div>
 
-					<BotModelField session={bot.session} />
+					{developerMode && <BotModelField session={bot.session} />}
 
-					<div className={styles.panelSubBlock} data-bots-voice-settings="">
-						<VoicePreferencesFields
-							devices={audioInputs}
-							onOpenPicker={onOpenVoicePicker}
-							onUpdate={onUpdateVoicePrefs}
-							prefs={voicePrefs}
-							status={voiceStatus}
-						/>
-					</div>
+					{SessionVoiceSettings !== undefined && (
+						<div className={styles.panelSubBlock} data-bots-voice-settings="">
+							<SessionVoiceSettings label={bot.name} session={bot.session} simpleStatus={!developerMode} />
+						</div>
+					)}
 
 					<div className={styles.panelSubBlock}>
+						{renameWs !== undefined && (
+							<label className={styles.field}>
+								<span className={styles.fieldLabel}>{t("nameLabel")}</span>
+								<Input
+									data-bots-rename-input=""
+									maxLength={MAX_BOT_NAME_CHARS}
+									onValueChange={(v) => {
+										setName(v);
+										setNameError(undefined);
+										setSavedIdentity(false);
+									}}
+									placeholder={t("namePlaceholder")}
+									value={name}
+								/>
+							</label>
+						)}
+
 						<label className={styles.field}>
 							<span className={styles.fieldLabel}>{t("roleLabel")}</span>
 							<Input
@@ -694,12 +814,13 @@ export function BotPanel({
 							/>
 						)}
 
+						{nameError !== undefined && <ErrorLine text={nameError} />}
 						{action.error !== undefined && <ErrorLine text={action.error} />}
 						<div className={styles.panelFootRow}>
 							<Text className={styles.panelHint}>{savedIdentity ? t("saved") : ""}</Text>
 							<Button
 								density="compact"
-								disabled={action.pending || editProfile === undefined}
+								disabled={action.pending || !canSaveIdentity}
 								hierarchy="primary"
 								onClick={() => void saveIdentity()}
 								pending={action.pending}
@@ -709,7 +830,27 @@ export function BotPanel({
 						</div>
 					</div>
 
-					<PersonaField session={bot.session} />
+					{developerMode ? (
+						<PersonaField session={bot.session} />
+					) : (
+						<div className={styles.advancedBlock} data-bots-advanced-identity="">
+							<button
+								aria-expanded={showConsumerAdvanced}
+								className={styles.advancedToggle}
+								data-bots-advanced-toggle=""
+								onClick={() => setShowConsumerAdvanced((open) => !open)}
+								type="button"
+							>
+								{t("advancedOptions")}
+							</button>
+							{showConsumerAdvanced && (
+								<div className={styles.advancedFields}>
+									<BotModelField session={bot.session} />
+									<PersonaField session={bot.session} />
+								</div>
+							)}
+						</div>
+					)}
 				</div>
 			)}
 

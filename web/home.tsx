@@ -3,24 +3,23 @@ import type { SessionId, WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { AddIcon, useMessages } from "@earendil-works/pi-roam/v1/web";
 import { StartComposer } from "@earendil-works/pi-roam/v1/web/coding";
 import { useState } from "react";
+import { formatBotStatusSubtitle } from "../bot-status.ts";
 import { BOT_TEMPLATES, type BotTemplate } from "../bot-templates.ts";
 import { messages } from "../messages.ts";
 import { BotMascot } from "./bot-mascot.tsx";
-import type { BotItem } from "./bots-data.ts";
+import { type BotItem, groupBotsBySpace } from "./bots-data.ts";
 import styles from "./bots.module.css";
 
 function BotCard({
 	bot,
-	showSpaceBadge,
 	onOpen,
 }: {
 	readonly bot: BotItem;
-	readonly showSpaceBadge: boolean;
 	readonly onOpen: () => void;
 }) {
+	const { t } = useMessages(messages);
 	const [hovered, setHovered] = useState(false);
-	const subtitle =
-		showSpaceBadge && bot.spaceName.length > 0 ? `${bot.spaceName} · ${bot.status.subtitle}` : bot.status.subtitle;
+	const subtitle = formatBotStatusSubtitle(bot.status, t);
 
 	return (
 		<button
@@ -80,6 +79,7 @@ function TemplateCard({
 }
 
 export function BotsHome({
+	piWorkspace,
 	defaultWorkspace,
 	canCreateBot,
 	developerMode,
@@ -90,6 +90,7 @@ export function BotsHome({
 	onPickTemplate,
 	onStartedChat,
 }: {
+	readonly piWorkspace: WorkspaceId | undefined;
 	readonly defaultWorkspace: WorkspaceId | undefined;
 	readonly canCreateBot: boolean;
 	readonly developerMode: boolean;
@@ -106,8 +107,33 @@ export function BotsHome({
 	const visibleTemplates = developerMode
 		? BOT_TEMPLATES
 		: BOT_TEMPLATES.filter((item) => item.consumer || item.id === "web-scout");
-	const distinctSpaces = new Set(bots.map((b) => b.spaceName)).size;
-	const showSpaceBadge = distinctSpaces > 1;
+
+	const spaceGroups = groupBotsBySpace(bots, {
+		piWorkspace,
+		defaultTargetWorkspace: defaultWorkspace,
+		myBotsLabel: t("myBots"),
+		sharedBotsLabel: t("sharedBots"),
+	});
+	const showSpaceGroups = spaceGroups.length > 1;
+
+	const renderMobileBotRow = (bot: BotItem) => (
+		<button
+			className={styles.mobileContactRow}
+			key={bot.session}
+			onClick={() => onOpenBot(bot.session)}
+			type="button"
+		>
+			<BotMascot avatar={bot.avatar} label={bot.name} size={36} status={bot.status.kind} />
+			<div className={styles.workRowBody}>
+				<div className={styles.workRowTitle}>{bot.name}</div>
+				<Text className={styles.workRowMeta}>{formatBotStatusSubtitle(bot.status, t)}</Text>
+			</div>
+			{bot.status.badge === "question" && <span className={styles.badgeQuestion}>?</span>}
+			{bot.status.badge === "working" && <span className={styles.badgeWorking}>•••</span>}
+			{bot.status.badge === "unread" && <span className={styles.badgeDot} />}
+			{bot.status.badge === "failed" && <span className={styles.badgeFailed}>!</span>}
+		</button>
+	);
 
 	if (narrow) {
 		return (
@@ -123,54 +149,44 @@ export function BotsHome({
 					)}
 				</div>
 
-				<div className={styles.mobileContactList}>
-					{bots.map((bot) => (
-						<button
-							className={styles.mobileContactRow}
-							key={bot.session}
-							onClick={() => onOpenBot(bot.session)}
-							type="button"
-						>
-							<BotMascot avatar={bot.avatar} label={bot.name} size={36} status={bot.status.kind} />
-							<div className={styles.workRowBody}>
-								<div className={styles.workRowTitle}>{bot.name}</div>
-								<Text className={styles.workRowMeta}>
-									{showSpaceBadge && bot.spaceName.length > 0
-										? `${bot.spaceName} · ${bot.status.subtitle}`
-										: bot.status.subtitle}
-								</Text>
-							</div>
-							{bot.status.badge === "question" && <span className={styles.badgeQuestion}>?</span>}
-							{bot.status.badge === "working" && <span className={styles.badgeWorking}>•••</span>}
-							{bot.status.badge === "unread" && <span className={styles.badgeDot} />}
-							{bot.status.badge === "failed" && <span className={styles.badgeFailed}>!</span>}
-						</button>
-					))}
+				{showSpaceGroups ? (
+					<div className={styles.homeSpaceSections}>
+						{spaceGroups.map((group) => (
+							<section className={styles.mobileContactList} data-bots-space-group={group.label} key={group.key}>
+								<Text className={styles.sectionTitle}>{group.label}</Text>
+								{group.bots.map(renderMobileBotRow)}
+							</section>
+						))}
+					</div>
+				) : (
+					<div className={styles.mobileContactList}>
+						{bots.map(renderMobileBotRow)}
 
-					{bots.length === 0 && canCreateBot && (
-						<>
-							<Text className={styles.sectionTitle}>{t("templatesLabel")}</Text>
-							{visibleTemplates.map((template) => (
-								<button
-									className={styles.mobileContactRow}
-									key={template.id}
-									onClick={() => onPickTemplate(template)}
-									type="button"
-								>
-									<BotMascot
-										avatar={{ shape: template.shape, color: template.color, expression: template.expression }}
-										label={template.name}
-										size={36}
-									/>
-									<div className={styles.workRowBody}>
-										<div className={styles.workRowTitle}>{template.name}</div>
-										<Text className={styles.workRowMeta}>{template.role}</Text>
-									</div>
-								</button>
-							))}
-						</>
-					)}
-				</div>
+						{bots.length === 0 && canCreateBot && (
+							<>
+								<Text className={styles.sectionTitle}>{t("templatesLabel")}</Text>
+								{visibleTemplates.map((template) => (
+									<button
+										className={styles.mobileContactRow}
+										key={template.id}
+										onClick={() => onPickTemplate(template)}
+										type="button"
+									>
+										<BotMascot
+											avatar={{ shape: template.shape, color: template.color, expression: template.expression }}
+											label={template.name}
+											size={36}
+										/>
+										<div className={styles.workRowBody}>
+											<div className={styles.workRowTitle}>{template.name}</div>
+											<Text className={styles.workRowMeta}>{template.role}</Text>
+										</div>
+									</button>
+								))}
+							</>
+						)}
+					</div>
+				)}
 
 				{developerMode && defaultWorkspace !== undefined && (
 					<div className={styles.mobileQuickChat}>
@@ -201,29 +217,47 @@ export function BotsHome({
 				</div>
 			)}
 
-			<div className={styles.homeGrid}>
-				{bots.map((bot) => (
-					<BotCard
-						bot={bot}
-						key={bot.session}
-						onOpen={() => onOpenBot(bot.session)}
-						showSpaceBadge={showSpaceBadge}
-					/>
-				))}
-				{bots.length === 0 &&
-					canCreateBot &&
-					visibleTemplates.map((template) => (
-						<TemplateCard key={template.id} onPick={() => onPickTemplate(template)} template={template} />
+			{showSpaceGroups ? (
+				<div className={styles.homeSpaceSections}>
+					{spaceGroups.map((group, idx) => (
+						<section className={styles.homeSpaceSection} data-bots-space-group={group.label} key={group.key}>
+							<Text className={styles.homeSpaceTitle}>{group.label}</Text>
+							<div className={styles.homeGrid}>
+								{group.bots.map((bot) => (
+									<BotCard bot={bot} key={bot.session} onOpen={() => onOpenBot(bot.session)} />
+								))}
+								{idx === spaceGroups.length - 1 && canCreateBot && (
+									<button className={styles.newBotCard} onClick={onNewBot} type="button">
+										<span className={styles.newBotCardIcon}>
+											<AddIcon />
+										</span>
+										<span className={styles.botCardName}>{t("newBot")}</span>
+									</button>
+								)}
+							</div>
+						</section>
 					))}
-				{canCreateBot && (
-					<button className={styles.newBotCard} onClick={onNewBot} type="button">
-						<span className={styles.newBotCardIcon}>
-							<AddIcon />
-						</span>
-						<span className={styles.botCardName}>{t("newBot")}</span>
-					</button>
-				)}
-			</div>
+				</div>
+			) : (
+				<div className={styles.homeGrid}>
+					{bots.map((bot) => (
+						<BotCard bot={bot} key={bot.session} onOpen={() => onOpenBot(bot.session)} />
+					))}
+					{bots.length === 0 &&
+						canCreateBot &&
+						visibleTemplates.map((template) => (
+							<TemplateCard key={template.id} onPick={() => onPickTemplate(template)} template={template} />
+						))}
+					{canCreateBot && (
+						<button className={styles.newBotCard} onClick={onNewBot} type="button">
+							<span className={styles.newBotCardIcon}>
+								<AddIcon />
+							</span>
+							<span className={styles.botCardName}>{t("newBot")}</span>
+						</button>
+					)}
+				</div>
+			)}
 		</div>
 	);
 }

@@ -174,6 +174,16 @@ export const BotProfileStore = botsPlugin.local("store", {
 			}),
 			StoredBotMemory,
 		),
+		updateBotMemory: method(
+			obj({
+				session: SessionId,
+				id: str(),
+				text: str(),
+				until: opt(str()),
+				byName: opt(str()),
+			}),
+			StoredBotMemory,
+		),
 		forgetBotMemory: method(
 			obj({
 				session: SessionId,
@@ -353,6 +363,7 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 						const updated: StoredBotMemory = {
 							...duplicate,
 							text: text.trim(),
+							byName: byName || duplicate.byName,
 							until,
 							createdAt: Date.now(),
 						};
@@ -380,6 +391,22 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 					};
 					tx.put(botMemoriesTable, row);
 					return row;
+				}, ctx),
+			updateBotMemory: ({ session, id, text, until, byName }, ctx) =>
+				self.tx(async (tx) => {
+					const cleanId = id.trim();
+					const existing = await tx.get(botMemoriesTable, { id: cleanId });
+					if (existing === undefined || existing.session !== session) {
+						throw invalid("args", `work.bots: memory note "${cleanId}" not found`);
+					}
+					const next: StoredBotMemory = {
+						...existing,
+						text: text.trim(),
+						until: until === undefined ? existing.until : until,
+						byName: byName === undefined ? existing.byName : byName,
+					};
+					tx.put(botMemoriesTable, next);
+					return next;
 				}, ctx),
 			forgetBotMemory: ({ session, id, match }, ctx) =>
 				self.tx(async (tx) => {

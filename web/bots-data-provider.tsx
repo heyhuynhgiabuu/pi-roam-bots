@@ -199,8 +199,9 @@ export function BotsDataProvider({ children }: { readonly children: ReactNode })
 	const nowMs = useMinuteTick();
 
 	const piInfo = piHold.kind === "ready" ? piHold.held.data.info : undefined;
-	const piWorkspace = piInfo?.workspace;
+	const piRootId = piInfo?.workspace;
 	const hasPiRoot = piInfo?.present === true;
+	const piWorkspace = hasPiRoot ? piRootId : undefined;
 
 	const selectionRoots = useMemo<readonly RootDescriptor[]>(() => {
 		if (hasPiRoot && piWorkspace !== undefined) {
@@ -262,7 +263,7 @@ export function BotsDataProvider({ children }: { readonly children: ReactNode })
 				(a, b) => a.path.length - b.path.length || a.name.localeCompare(b.name),
 			);
 			for (const row of sorted) {
-				const isPi = row.path.length === 1 || row.workspace === piWorkspace;
+				const isPi = row.path.length === 1 || row.workspace === piRootId;
 				writableSpaces.push({
 					workspace: row.workspace,
 					name: row.name,
@@ -345,7 +346,7 @@ export function BotsDataProvider({ children }: { readonly children: ReactNode })
 			const waitingCount = inbox.waitingBySession.get(session)?.length ?? 0;
 			const parentWorkspace = sessionRow.parent;
 			const spaceName =
-				parentWorkspace === piWorkspace ? "" : (placeNameById.get(parentWorkspace) ?? "");
+				parentWorkspace === piRootId ? "" : (placeNameById.get(parentWorkspace) ?? "");
 
 			unsortedBots.push({
 				session,
@@ -394,7 +395,7 @@ export function BotsDataProvider({ children }: { readonly children: ReactNode })
 			automationsAvailable,
 			inbox,
 		};
-	}, [allPlacesHold, writableHold, piWorkspace, hasPiRoot, selectionRoots, snapshots, inbox, nowMs]);
+	}, [allPlacesHold, writableHold, piRootId, piWorkspace, hasPiRoot, selectionRoots, snapshots, inbox, nowMs]);
 
 	return (
 		<BotsDataContext.Provider value={data}>

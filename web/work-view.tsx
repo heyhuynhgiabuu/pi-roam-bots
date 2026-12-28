@@ -10,17 +10,19 @@ import type { BotsInbox } from "./inbox-hook.ts";
 
 function RequestDetailPane({
 	requestId,
+	fallbackTitle,
 	onClose,
 	onRefresh,
 }: {
 	readonly requestId: RequestId;
+	readonly fallbackTitle: string;
 	readonly onClose: () => void;
 	readonly onRefresh: () => void;
 }) {
 	const state = useRequest(requestId, { onRefresh });
 	const text = useMessageText();
 	const title =
-		state.title === undefined ? "Request" : typeof state.title === "string" ? state.title : text(state.title);
+		state.title === undefined ? fallbackTitle : typeof state.title === "string" ? state.title : text(state.title);
 	return (
 		<RequestBrowser onClose={onClose} title={title}>
 			<RequestSheet state={state} />
@@ -88,7 +90,7 @@ export function WorkView({
 									<div className={styles.workRowTitle}>
 										{req.description ||
 											(req.title === undefined
-												? "Request"
+												? t("requestFallback")
 												: typeof req.title === "string"
 													? req.title
 													: text(req.title))}
@@ -105,6 +107,7 @@ export function WorkView({
 
 			{activeId !== undefined && (
 				<RequestDetailPane
+					fallbackTitle={t("requestFallback")}
 					onClose={() => select(undefined)}
 					onRefresh={inbox.refresh}
 					requestId={activeId}

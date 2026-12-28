@@ -29,6 +29,7 @@ import { BotSessionView } from "./bot-view.tsx";
 import type { BotItem } from "./bots-data.ts";
 import { BotsDataProvider, useBotsData } from "./bots-data-provider.tsx";
 import styles from "./bots.module.css";
+import { BotsConsumerProvider } from "./consumer-context.tsx";
 import { useDeveloperMode } from "./consumer-prefs.ts";
 import { BotsHome } from "./home.tsx";
 import { ReportsView } from "./reports-view.tsx";
@@ -168,7 +169,7 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 			host.root(async (rootCtx) => {
 				const parentWs = await rootCtx.get(Workspace, { workspace: bot.parentWorkspace });
 				const move = withTicks(parentWs, "move");
-				if (move === undefined) throw new Error("Not allowed to archive this bot.");
+				if (move === undefined) throw new Error(t("archiveNotAllowed"));
 				await move.archiveWorkspace({ workspace: bot.session, archived: true }, rootCtx);
 			}, ctx),
 		);
@@ -181,7 +182,7 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 			host.root(async (rootCtx) => {
 				const parentWs = await rootCtx.get(Workspace, { workspace: bot.parentWorkspace });
 				const move = withTicks(parentWs, "move");
-				if (move === undefined) throw new Error("Not allowed to delete this bot.");
+				if (move === undefined) throw new Error(t("deleteNotAllowed"));
 				await move.removeWorkspace({ workspace: bot.session }, rootCtx);
 			}, ctx),
 		);
@@ -278,6 +279,7 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 					onOpenBot={openSession}
 					onPickTemplate={(template) => setModal({ kind: "create", template })}
 					onStartedChat={openSession}
+					piWorkspace={data.piWorkspace}
 				/>
 			);
 			break;
@@ -318,7 +320,8 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 	const workCount = data.inbox.totalCount;
 
 	return (
-		<div className={styles.appShell}>
+		<BotsConsumerProvider value={!developerMode}>
+			<div className={styles.appShell}>
 			{narrow && (
 				<TitleBarItem id="work.bots.menu">
 					<button
@@ -421,6 +424,7 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 					writableSpaces={data.writableSpaces}
 				/>
 			)}
-		</div>
+			</div>
+		</BotsConsumerProvider>
 	);
 }

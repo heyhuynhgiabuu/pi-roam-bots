@@ -45,7 +45,7 @@ export function ProfileSettingsSection() {
 	};
 
 	return (
-		<div className={styles.voiceSettingsPane} data-bots-profile-settings="">
+		<div className={styles.profileSettingsPane} data-bots-profile-settings="">
 			<Text className={styles.panelHint}>{t("profileSectionIntro")}</Text>
 
 			<form

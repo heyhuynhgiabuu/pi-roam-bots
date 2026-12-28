@@ -16,7 +16,6 @@ import {
 	uuidv7,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
-import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
 import { AgentConversation, AgentKind, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
@@ -32,14 +31,9 @@ import {
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
 import type { ConversationView, EntryRecord } from "@earendil-works/pi-roam/v1/web";
-import { BotCreator, BotMemoryNotes, VoiceMode } from "../contract.ts";
-import {
-	createVoiceHoldStore,
-	FORGET_TOOL_NAME,
-	formatVoicePrompt,
-	REMEMBER_TOOL_NAME,
-	VOICE_PROMPT,
-} from "../worker.ts";
+import { BotCreator, BotMemoryNotes } from "../contract.ts";
+import { BotProfileStore } from "../store.ts";
+import { FORGET_TOOL_NAME, REMEMBER_TOOL_NAME } from "../worker.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const BOTS_BASE = process.env.PI_ROAM_BOTS_DIR ?? join(homedir(), "pi-scratch", "bots");
@@ -92,41 +86,12 @@ afterEach(async () => {
 	server = undefined;
 });
 
-describe("worker VoiceMode, BotProfileKind thingHarness, and memory tools", () => {
-	it("activates VOICE_PROMPT only while at least one caller hold is on and handles multi-tab & isolated host stores safely", () => {
-		const hostA = createVoiceHoldStore();
-		const hostB = createVoiceHoldStore();
-		assert.equal(hostA.section("1"), undefined);
-
-		hostA.set("1", "person:p1:1", true, "vi-VN");
-		const viPrompt = hostA.section("1");
-		assert.ok(viPrompt !== undefined && viPrompt.includes(VOICE_PROMPT));
-		assert.ok(viPrompt.includes("Vietnamese"));
-		assert.equal(hostB.section("1"), undefined, "isolated worker hosts must not cross-contaminate conversation 1");
-
-		hostA.set("1", "person:p1:2", true, "en-US");
-		hostA.set("1", "person:p1:1", false);
-		assert.equal(hostA.section("1"), VOICE_PROMPT);
-
-		hostA.set("1", "person:p1:2", false);
-		assert.equal(hostA.section("1"), undefined);
-	});
-
-	it("formats English prompt concisely, handles auto bilingual mode, and appends spoken language directive for non-English tags", () => {
-		assert.equal(formatVoicePrompt(undefined), VOICE_PROMPT);
-		assert.equal(formatVoicePrompt("en-US"), VOICE_PROMPT);
-		const autoPrompt = formatVoicePrompt("auto");
-		assert.ok(autoPrompt.includes(VOICE_PROMPT));
-		assert.ok(autoPrompt.includes("Match the language"));
-		const vi = formatVoicePrompt("vi-VN");
-		assert.ok(vi.includes("Speak Vietnamese"));
-	});
-
-	it("serves VoiceMode & BotMemoryNotes RBAC on a real session worker", async () => {
+describe("worker BotProfileKind thingHarness and Memory v2 tools", () => {
+	it("enforces BotMemoryNotes RBAC for outsider, viewer, and owner", async () => {
 		server = await testServer({ plugins: [ROOT] }, context);
 		const owner = await machineOwner(server, context);
 		const outsider = await invitedPerson(server, { name: "Outsider", in: [], role: "viewer" }, context);
-		const botName = `VoiceMode Worker ${Date.now()}`;
+		const botName = `Memory RBAC Worker ${Date.now()}`;
 		const botFolder = join(BOTS_BASE, botName.toLowerCase().replace(/[^a-z0-9]+/g, "-"));
 
 		try {
@@ -135,37 +100,7 @@ describe("worker VoiceMode, BotProfileKind thingHarness, and memory tools", () =
 				return creator.createBot({ name: botName }, ctx);
 			});
 			const sessionViewer = await invitedPerson(server, { name: "SessionViewer", in: [session], role: "viewer" }, context);
-			const params = { session, conversation: "1" as ConversationKey };
 
-			await assert.rejects(
-				() => as(outsider, (ctx) => ctx.get(VoiceMode, params)),
-				/access|not allowed|denied|forbidden/i,
-			);
-
-			await as(sessionViewer, async (ctx) => {
-				const obj = await ctx.get(VoiceMode, params);
-				const read = withTicks(obj, "read");
-				const send = withTicks(obj, "send");
-				assert.ok(read !== undefined, "viewer should get read tick");
-				assert.equal(send, undefined, "viewer must NOT get send tick on VoiceMode");
-				assert.equal(await until(read.on, (v) => v === false, within("viewer initial on", ctx)), false);
-			});
-
-			await as(owner, async (ctx) => {
-				const obj = await ctx.get(VoiceMode, params);
-				const send = withTicks(obj, "send");
-				assert.ok(send !== undefined, "owner should get send tick");
-				await send.set({ on: true, language: "auto" }, ctx);
-				assert.equal(await until(send.on, (v) => v === true, within("owner set on", ctx)), true);
-			});
-
-			await as(owner, async (ctx) => {
-				const obj = await ctx.get(VoiceMode, params);
-				const read = withTicks(obj, "read")!;
-				assert.equal(await until(read.on, (v) => v === false, within("after release", ctx)), false);
-			});
-
-			// BotMemoryNotes RBAC: outsider denied, viewer read-only (canEdit=false), owner editable
 			await assert.rejects(
 				() => as(outsider, (ctx) => ctx.get(BotMemoryNotes, { session })),
 				/no access|denied|forbidden/i,
@@ -174,6 +109,7 @@ describe("worker VoiceMode, BotProfileKind thingHarness, and memory tools", () =
 				const bm = await ctx.get(BotMemoryNotes, { session });
 				assert.equal(await until(bm.canEdit, (v) => v === false, within("viewer canEdit", ctx)), false);
 				await assert.rejects(() => bm.add({ text: "viewer hijack" }, ctx), /not allowed|forbidden/i);
+				await assert.rejects(() => bm.update({ id: "x", text: "viewer hijack" }, ctx), /not allowed|forbidden/i);
 				await assert.rejects(() => bm.forget({ match: "anything" }, ctx), /not allowed|forbidden/i);
 			});
 			await as(owner, async (ctx) => {
@@ -181,7 +117,10 @@ describe("worker VoiceMode, BotProfileKind thingHarness, and memory tools", () =
 				assert.equal(await until(bm.canEdit, (v) => v === true, within("owner canEdit", ctx)), true);
 				const note = await bm.add({ text: "Prefer concise replies" }, ctx);
 				assert.equal(note.text, "Prefer concise replies");
-				const removed = await bm.forget({ match: "concise" }, ctx);
+				const updated = await bm.update({ id: note.id, text: "Prefer concise Vietnamese replies" }, ctx);
+				assert.equal(updated.id, note.id);
+				assert.equal(updated.text, "Prefer concise Vietnamese replies");
+				const removed = await bm.forget({ match: "Vietnamese" }, ctx);
 				assert.equal(removed.removed, 1);
 			});
 		} finally {
@@ -189,7 +128,7 @@ describe("worker VoiceMode, BotProfileKind thingHarness, and memory tools", () =
 		}
 	});
 
-	it("activates remember/forget direct tools on a real Bot session worker and withholds them from plain Coding sessions", async () => {
+	it("validates worker remember(about, replaceId), keeps byPerson='bot', enforces secret-guard, and withholds tools from Coding sessions", async () => {
 		server = await testServer({ plugins: [ROOT, TEST_MODEL_PROVIDER] }, context);
 		const owner = await machineOwner(server, context);
 		const pi = await server.host.root(async (ctx) => (await ctx.get(Things, {})).pi({}, ctx), context);
@@ -197,45 +136,101 @@ describe("worker VoiceMode, BotProfileKind thingHarness, and memory tools", () =
 		const botFolder = join(BOTS_BASE, botName.toLowerCase().replace(/[^a-z0-9]+/g, "-"));
 
 		try {
-			// 1. Real Bot session: scripted model calls remember (valid), remember (PIN secret -> error), then forget (valid)
+			// Create a Bot session and invite "Vợ" so worker `about` attribution can be validated against real members.
+			const { session: botSession } = await as(owner, async (ctx) => {
+				const creator = await ctx.get(BotCreator, {});
+				return creator.createBot({ name: botName, role: "Kitchen helper" }, ctx);
+			});
+			await invitedPerson(server, { name: "Vợ", in: [botSession], role: "editor" }, context);
+
+			// Seed one existing note so worker can test in-place replaceId in the same turn.
+			const seeded = await as(owner, async (ctx) => {
+				const bm = await ctx.get(BotMemoryNotes, { session: botSession });
+				return bm.add({ text: "Old diet rule", about: "Vợ" }, ctx);
+			});
+
 			const botProvider = await testModelProvider(
 				server,
 				{
 					workspace: pi,
 					by: owner,
 					script: [
-						callAnswer(REMEMBER_TOOL_NAME, { text: "No spicy food for kids" }),
+						callAnswer(REMEMBER_TOOL_NAME, { text: "Không ăn cay", about: "vợ" }),
+						callAnswer(REMEMBER_TOOL_NAME, { text: "Thích cà phê sữa", about: "SpoofedAdmin" }),
+						callAnswer(REMEMBER_TOOL_NAME, {
+							text: "Không ăn cay và ít dầu mỡ",
+							replaceId: seeded.id,
+						}),
+						callAnswer(REMEMBER_TOOL_NAME, {
+							text: "Bad replace target",
+							replaceId: "missing-id",
+						}),
 						callAnswer(REMEMBER_TOOL_NAME, { text: "PIN: 4321" }),
-						callAnswer(FORGET_TOOL_NAME, { match: "spicy" }),
+						callAnswer(FORGET_TOOL_NAME, { match: "cà phê" }),
 						"Done.",
 					],
 				},
 				context,
 			);
-			const botModel = { provider: botProvider, model: ids.model("faux-1"), thinking: "off" } as const;
-			const { session: botSession } = await as(owner, async (ctx) => {
-				const creator = await ctx.get(BotCreator, {});
-				return creator.createBot({ name: botName, role: "Kitchen helper", model: botModel }, ctx);
+			await as(owner, async (ctx) => {
+				const list = await ctx.get(ThingsList, { workspace: botSession, kind: AgentKind.name, from: "" });
+				const [row] = (await until(list.list, (l) => l.rows.length > 0, within("agent", ctx))).rows;
+				const agent = await ctx.get(AgentKind.contract, {
+					workspace: botSession,
+					thing: idOf(AgentKind, row!)!,
+				});
+				const main = (await until(agent.main, (k) => k !== null, within("main", ctx)))!;
+				await withTicks(agent, "configure")!.setModel(
+					{
+						conversation: main,
+						model: { provider: botProvider, model: ids.model("faux-1"), thinking: "off" },
+					},
+					ctx,
+				);
 			});
 
 			const botView = await runTurn(owner, botSession, "Remember our kitchen rules.");
 			const botResults = toolResultsOf(botView);
-			assert.equal(botResults.length, 3, "Bot worker should execute all 3 direct memory tool calls");
-			assert.equal(botResults[0]!.isError, false, "valid remember call should succeed");
-			assert.ok(botResults[0]!.text.includes("No spicy food for kids"));
-			assert.equal(botResults[1]!.isError, true, "PIN secret remember call must be refused by secret-guard");
-			assert.match(botResults[1]!.text, /secret|pin/i);
-			assert.equal(botResults[2]!.isError, false, "valid forget call should succeed");
-			assert.ok(botResults[2]!.text.includes('"removed":1'));
+			assert.equal(botResults.length, 6, "Bot worker should execute all 6 direct memory tool calls");
 
-			// Verify note was deleted cleanly on server
-			await as(owner, async (ctx) => {
-				const bm = await ctx.get(BotMemoryNotes, { session: botSession });
-				const bundle = await bm.promptBundle({}, ctx);
-				assert.equal(bundle.botNotes.length, 0);
-			});
+			assert.equal(botResults[0]!.isError, false, "valid remember call with known about should succeed");
+			const firstPayload = JSON.parse(botResults[0]!.text) as { saved: string; text: string; about?: string };
+			assert.equal(firstPayload.text, "Không ăn cay");
+			assert.equal(firstPayload.about, "Vợ", "known member name should be canonicalized");
 
-			// 2. Plain Coding session (NO BotProfileKind): remember tool must NOT be registered!
+			assert.equal(botResults[1]!.isError, false, "valid remember call with unknown about should succeed with empty byName");
+			const secondPayload = JSON.parse(botResults[1]!.text) as { saved: string; text: string; about?: string };
+			assert.equal(secondPayload.about, undefined, "spoofed unknown about must be dropped");
+
+			assert.equal(botResults[2]!.isError, false, "replaceId with existing note id should succeed");
+			const replacedPayload = JSON.parse(botResults[2]!.text) as { saved: string; text: string; about?: string };
+			assert.equal(replacedPayload.saved, seeded.id);
+			assert.equal(replacedPayload.text, "Không ăn cay và ít dầu mỡ");
+			assert.equal(replacedPayload.about, "Vợ", "replaceId without about preserves existing attribution");
+
+			assert.equal(botResults[3]!.isError, true, "replaceId with nonexistent id should return tool error");
+			assert.match(botResults[3]!.text, /not found/i);
+
+			assert.equal(botResults[4]!.isError, true, "PIN secret remember call must be refused by secret-guard");
+			assert.match(botResults[4]!.text, /secret|pin/i);
+
+			assert.equal(botResults[5]!.isError, false, "valid forget call should succeed");
+			assert.ok(botResults[5]!.text.includes('"removed":1'));
+
+			// Verify SQLite rows strictly keep `byPerson === "bot"` for worker-created note even when `byName === "Vợ"`
+			const storedRows = await server.host.root(async (ctx) => {
+				const store = await ctx.get(BotProfileStore, {});
+				return (await store.botMemories.bySession.page({ session: botSession }, 10, ctx)).items;
+			}, context);
+			assert.equal(storedRows.length, 2);
+			const workerAdded = storedRows.find((row) => row.id === firstPayload.saved)!;
+			assert.equal(workerAdded.byName, "Vợ");
+			assert.equal(workerAdded.byPerson, "bot", "worker remember MUST keep byPerson='bot' to prevent PersonId spoofing");
+			const workerReplaced = storedRows.find((row) => row.id === seeded.id)!;
+			assert.equal(workerReplaced.text, "Không ăn cay và ít dầu mỡ");
+			assert.equal(workerReplaced.byName, "Vợ");
+
+			// Plain Coding session (NO BotProfileKind): remember tool must NOT be registered!
 			const codingProvider = await testModelProvider(
 				server,
 				{

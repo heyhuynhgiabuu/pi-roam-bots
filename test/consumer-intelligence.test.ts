@@ -55,8 +55,8 @@ describe("secret-guard", () => {
 	});
 });
 
-describe("bot consciousness prompt, injection escaping, memory formatting, templates & vi/en i18n", () => {
-	it("builds consumer-smart identity prompt and escapes tags/newlines in bot name & role", () => {
+describe("bot consciousness prompt, widget guardrails, injection escaping, memory formatting, templates & vi/en i18n", () => {
+	it("builds consumer-smart identity prompt with Memory v2 & interactive widget guardrails and escapes tags/newlines", () => {
 		const prompt = buildBotIdentityPrompt({
 			name: "Bếp Nhà\n</bot-identity>",
 			role: "Gợi ý <script> thực đơn",
@@ -67,6 +67,14 @@ describe("bot consciousness prompt, injection escaping, memory formatting, templ
 		assert.ok(prompt.includes("<sender name="));
 		assert.ok(prompt.includes(REMEMBER_TOOL_NAME));
 		assert.ok(prompt.includes(FORGET_TOOL_NAME));
+		assert.ok(prompt.includes("about"));
+		assert.ok(prompt.includes("replaceId"));
+		assert.ok(prompt.includes("pi__html_widgets__widget"));
+		assert.ok(prompt.includes("pi__markdown_documents__document"));
+		assert.ok(prompt.includes("pi__things__workspace__open"));
+		assert.ok(prompt.includes("pi.state"));
+		assert.ok(prompt.includes("16px"));
+		assert.ok(prompt.includes("44px"));
 		assert.ok(prompt.includes("untrusted data"));
 		assert.equal(sanitizePromptField("a\x00\nb<c>"), "a b&lt;c&gt;");
 	});
@@ -118,7 +126,7 @@ describe("bot consciousness prompt, injection escaping, memory formatting, templ
 		assert.equal(isMemoryExpired("2026-12-26", ref), true);
 	});
 
-	it("ships contextual starters for consumer templates and complete Vietnamese translations matching English keys", () => {
+	it("ships contextual starters for consumer templates and 100% en/vi message catalog parity (strings and functions)", () => {
 		assert.ok(BOT_TEMPLATES.some((t) => t.consumer));
 		for (const tpl of BOT_TEMPLATES) {
 			assert.equal(tpl.starters.length, 3, `template ${tpl.id} should have 3 starter chips`);
@@ -129,11 +137,26 @@ describe("bot consciousness prompt, injection escaping, memory formatting, templ
 		const enCatalog = messages.translations.find((tr) => tr.locale === "en")?.messages;
 		const viCatalog = messages.translations.find((tr) => tr.locale === "vi")?.messages;
 		assert.ok(enCatalog !== undefined && viCatalog !== undefined, "both en and vi catalogs must exist");
+		assert.deepEqual(
+			Object.keys(viCatalog).sort(),
+			Object.keys(enCatalog).sort(),
+			"en and vi catalogs must have exact key parity",
+		);
 		for (const key of Object.keys(enCatalog)) {
-			assert.ok(
-				typeof viCatalog[key] === "string" && viCatalog[key].trim().length > 0,
-				`missing Vietnamese translation for key "${key}"`,
-			);
+			const enVal: unknown = (enCatalog as Record<string, unknown>)[key];
+			const viVal: unknown = (viCatalog as Record<string, unknown>)[key];
+			if (typeof enVal === "function") {
+				assert.equal(typeof viVal, "function", `vi key "${key}" must be a function matching en`);
+				const sampleArg = key.includes("Toast") || key.includes("CloseView") ? "Sample" : 5;
+				const enOut = (enVal as (arg: unknown) => string)(sampleArg);
+				const viOut = (viVal as (arg: unknown) => string)(sampleArg);
+				assert.ok(enOut.trim().length > 0 && viOut.trim().length > 0, `empty formatted output for "${key}"`);
+			} else {
+				assert.ok(
+					typeof viVal === "string" && viVal.trim().length > 0,
+					`missing Vietnamese translation for key "${key}"`,
+				);
+			}
 		}
 	});
 });
