@@ -1031,7 +1031,7 @@ export function BotPanel({
 					role="tab"
 					type="button"
 				>
-					{t(id)}
+					<span className={styles.panelTabLabel}>{t(id)}</span>
 				</button>
 			))}
 		</div>

@@ -11,6 +11,8 @@ import {
 	EpochMs,
 	idOf,
 	int,
+	LocaleChoice,
+	MyMarks,
 	obj,
 	opt,
 	type PiRoamPrincipal,
@@ -20,6 +22,7 @@ import {
 	str,
 	ThingsList,
 	until,
+	uuidv7,
 	viewer,
 	Workspace,
 	withTicks,
@@ -30,7 +33,7 @@ import { DocumentKind } from "@earendil-works/pi-roam/v1/markdown-documents";
 import { InstructionsKind } from "@earendil-works/pi-roam/v1/prompt";
 import { SessionSearch } from "@earendil-works/pi-roam/v1/search";
 import { makeThing, makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
-import { AgentKind, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { AgentConversation, AgentKind, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	BROWSER_SKIP,
 	callAnswer,
@@ -215,6 +218,46 @@ export default defineFacet((_host, self) => {
 		views: [],
 		settings: { component: ScheduleSettings, read: READ },
 	});
+});
+`,
+	);
+	return dir;
+}
+
+function createStubSharedPhoneBarPlugin(): string {
+	const parentDir = mkdtempSync(join(tmpdir(), "stub-phonebar-root-"));
+	tempDirs.push(parentDir);
+	symlinkSync(join(ROOT, "node_modules"), join(parentDir, "node_modules"), "dir");
+	const dir = join(parentDir, "stub-phonebar");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		join(dir, "plugin.json"),
+		JSON.stringify({
+			name: "stub.phonebar",
+			version: "0.1.0",
+			title: "Shared Phone Bar Stub",
+			description: "Stub plugin contributing HostPhoneRail for Radius shared phone bar tests.",
+			requires: ["pi.chrome"],
+		}),
+	);
+	writeFileSync(
+		join(dir, "web.tsx"),
+		`import { defineFacet } from "@earendil-works/pi-roam/v1";
+import { HostPhoneRail } from "@earendil-works/pi-roam/v1/web/chrome";
+
+export default defineFacet((_host, self) => {
+	self.contribute(HostPhoneRail, 8);
+	if (typeof document !== "undefined") {
+		const style = document.documentElement.style;
+		style.setProperty("--safe-area-inset-top", "44px");
+		style.setProperty("--safe-area-inset-right", "0px");
+		style.setProperty("--safe-area-inset-bottom", "34px");
+		style.setProperty("--safe-area-inset-left", "0px");
+		style.setProperty("--titlebar-area-x", "48px");
+		style.setProperty("--titlebar-area-y", "0px");
+		style.setProperty("--titlebar-area-width", "calc(100vw - 96px)");
+		style.setProperty("--titlebar-area-height", "44px");
+	}
 });
 `,
 	);
@@ -558,10 +601,24 @@ describe("work.bots Chromium E2E", () => {
 		await page.browser.wait(`document.querySelector("[data-bots-mobile-tabs]") !== null`);
 		await page.browser.wait(`(document.body.textContent ?? "").includes("Mobile Bot")`);
 
-		// Open sheet-backed drawer and verify history.back() closes it
+		// Standalone phone regression: no shared phone bar, work.bots.menu mounts in title-bar items slot, drawer inset: 0
 		await page.browser.wait(`document.querySelector('button[aria-label="Open sidebar"]') !== null`);
+		const standaloneChecks = await page.browser.evaluate<{
+			hasSharedPhoneBar: boolean;
+			menuInItemsSlot: boolean;
+		}>(`({
+			hasSharedPhoneBar: document.querySelector("[data-shared-phone-bar]") !== null,
+			menuInItemsSlot: document.querySelector('[data-title-bar-slot="items"] button[aria-label="Open sidebar"]') !== null,
+		})`);
+		assert.equal(standaloneChecks.hasSharedPhoneBar, false, "standalone phone must not mount [data-shared-phone-bar]");
+		assert.equal(standaloneChecks.menuInItemsSlot, true, "standalone phone must mount work.bots.menu inside items slot");
+
 		await page.browser.click('button[aria-label="Open sidebar"]');
 		await page.browser.wait(`document.querySelector("[data-bots-drawer]") !== null`);
+		const standaloneDrawerTop = await page.browser.evaluate<number>(
+			`document.querySelector("[data-bots-drawer]")?.parentElement?.getBoundingClientRect().top ?? -1`,
+		);
+		assert.equal(standaloneDrawerTop, 0, "standalone drawer viewport must start at top: 0");
 		await page.browser.evaluate<void>(`history.back()`);
 		await page.browser.wait(`document.querySelector("[data-bots-drawer]") === null`);
 
@@ -2172,5 +2229,506 @@ describe("work.bots Chromium E2E", () => {
 		assert.equal(fontSizes14.userBubbleText, "14px", `user message should scale to 14px, got ${fontSizes14.userBubbleText}`);
 		assert.equal(fontSizes14.answerProse, "14px", `assistant answer should scale to 14px, got ${fontSizes14.answerProse}`);
 		assert.equal(fontSizes14.composer, "16px", `coarse-pointer composer must stay floored at 16px, got ${fontSizes14.composer}`);
+	});
+
+	it("integrates with Radius shared phone bar (HostPhoneRail), belowBar drawer, 1-tap PhoneMenu Bots profile, and 85vw drawer cap", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		const stubDir = createStubSharedPhoneBarPlugin();
+		page = await openPage(
+			{
+				plugins: [ROOT, stubDir],
+				viewport: PHONE,
+				ownServer: "stub shared phone bar",
+				as: machineOwner,
+			},
+			context,
+		);
+		await asOwner(page, async (ctx) => {
+			const creator = await ctx.get(BotCreator, {});
+			return creator.createBot({ name: "Radius Bot", role: "Helper" }, ctx);
+		});
+
+		await page.open(BOTS_HOME);
+		await page.browser.wait(`document.querySelector("[data-shared-phone-bar]") !== null`);
+		await page.browser.wait(`document.querySelector('[data-shared-phone-bar] button[aria-label="Open sidebar"]') !== null`);
+
+		const sharedBarChecks = await page.browser.evaluate<{
+			menuInItemsSlot: boolean;
+			railLeftStyle: string;
+			railButtonLeft: number;
+		}>(`(() => {
+			const bar = document.querySelector("[data-shared-phone-bar]");
+			const btn = bar?.querySelector('button[aria-label="Open sidebar"]');
+			const railWrap = btn?.parentElement;
+			return {
+				menuInItemsSlot: document.querySelector('[data-title-bar-slot="items"] button[aria-label="Open sidebar"]') !== null,
+				railLeftStyle: railWrap?.style.left ?? "",
+				railButtonLeft: btn?.getBoundingClientRect().left ?? -1,
+			};
+		})()`);
+		assert.equal(sharedBarChecks.menuInItemsSlot, false, "shared phone bar must NOT mount work.bots.menu in items slot");
+		assert.equal(sharedBarChecks.railLeftStyle, "8px", "rail button wrapper should align to HostPhoneRail left = 8px");
+		assert.ok(sharedBarChecks.railButtonLeft >= 0 && sharedBarChecks.railButtonLeft <= 20);
+
+		// Open drawer from shared phone bar rail button -> verify belowBar top offset & 85vw width cap even at enlarged font size
+		await page.browser.click('[data-shared-phone-bar] button[aria-label="Open sidebar"]');
+		await page.browser.wait(
+			`Math.abs(document.querySelector("[data-bots-drawer]")?.getBoundingClientRect().left ?? 999) < 1`,
+		);
+		const drawerChecks = await page.browser.evaluate<{
+			viewportTop: number;
+			backdropTop: number;
+			drawerWidth: number;
+			viewportWidth: number;
+			enlargedDrawerWidth: number;
+			sidebarOverflow: boolean;
+			popupPaddingTop: string;
+			popupPaddingRight: string;
+			popupPaddingBottom: string;
+			popupBorderTop: string;
+			landscapeLeftPadding: string;
+			landscapeAsideFlushRight: boolean;
+			landscapeAsideFlushBottom: boolean;
+			landscapeFootSingleRow: boolean;
+		}>(`(() => {
+			const popup = document.querySelector("[data-bots-drawer]");
+			const viewport = popup?.parentElement;
+			const backdrop = viewport?.previousElementSibling;
+			const aside = popup?.querySelector("aside");
+			const vw = window.innerWidth;
+			const cs = popup ? getComputedStyle(popup) : null;
+			const normalWidth = popup?.getBoundingClientRect().width ?? 0;
+			const viewportTop = viewport?.getBoundingClientRect().top ?? -1;
+			const backdropTop = backdrop?.getBoundingClientRect().top ?? -1;
+			const prevFont = document.documentElement.style.fontSize;
+			document.documentElement.style.fontSize = "24px";
+			const enlargedWidth = popup?.getBoundingClientRect().width ?? 0;
+			const sidebarOverflow = aside ? aside.scrollWidth > aside.clientWidth + 1 : true;
+			document.documentElement.style.fontSize = prevFont;
+			const prevLeft = document.documentElement.style.getPropertyValue("--safe-area-inset-left");
+			document.documentElement.style.setProperty("--safe-area-inset-left", "44px");
+			const landscapeLeftPadding = popup ? getComputedStyle(popup).paddingLeft : "";
+			const lPopupRect = popup?.getBoundingClientRect();
+			const lAsideRect = aside?.getBoundingClientRect();
+			const footBtns = aside?.lastElementChild
+				? Array.from(aside.lastElementChild.querySelectorAll("a, button"))
+				: [];
+			const footTops = footBtns.map((b) => b.getBoundingClientRect().top);
+			const landscapeFootSingleRow =
+				footTops.length > 0 && Math.max(...footTops) - Math.min(...footTops) <= 4;
+			document.documentElement.style.setProperty("--safe-area-inset-left", prevLeft || "0px");
+			return {
+				viewportTop,
+				backdropTop,
+				drawerWidth: normalWidth,
+				viewportWidth: vw,
+				enlargedDrawerWidth: enlargedWidth,
+				sidebarOverflow,
+				popupPaddingTop: cs?.paddingTop ?? "",
+				popupPaddingRight: cs?.paddingRight ?? "",
+				popupPaddingBottom: cs?.paddingBottom ?? "",
+				popupBorderTop: cs?.borderTopWidth ?? "",
+				landscapeLeftPadding,
+				landscapeAsideFlushRight:
+					lPopupRect !== undefined &&
+					lAsideRect !== undefined &&
+					Math.abs(lAsideRect.right - lPopupRect.right) <= 1,
+				landscapeAsideFlushBottom:
+					lPopupRect !== undefined &&
+					lAsideRect !== undefined &&
+					Math.abs(lAsideRect.bottom - lPopupRect.bottom) <= 1,
+				landscapeFootSingleRow,
+			};
+		})()`);
+		assert.equal(drawerChecks.viewportTop, 44, "belowBar drawerViewport must start below --safe-area-inset-top (44px)");
+		assert.equal(drawerChecks.backdropTop, 44, "belowBar drawerBackdrop must start below --safe-area-inset-top (44px)");
+		assert.equal(drawerChecks.popupPaddingTop, "0px", "belowBar drawerPanel must reset Elanor Drawer.Popup top padding");
+		assert.equal(drawerChecks.popupPaddingRight, "0px", "drawerPanel must reset Elanor Drawer.Popup right padding");
+		assert.equal(drawerChecks.popupPaddingBottom, "0px", "drawerPanel must reset Elanor Drawer.Popup bottom padding to avoid double safe-area inset");
+		assert.equal(drawerChecks.popupBorderTop, "0px", "drawerPanel must reset Elanor Drawer.Popup border");
+		assert.equal(drawerChecks.landscapeLeftPadding, "44px", "drawerPanel must apply physical padding-left from --safe-area-inset-left");
+		assert.equal(drawerChecks.landscapeAsideFlushRight, true, "aside must sit flush to drawerPanel right edge");
+		assert.equal(drawerChecks.landscapeAsideFlushBottom, true, "aside must sit flush to drawerPanel bottom edge");
+		assert.equal(drawerChecks.landscapeFootSingleRow, true, "sidebar footer controls must stay on one row with 44px left notch inset");
+		assert.ok(
+			drawerChecks.drawerWidth <= drawerChecks.viewportWidth * 0.85 + 0.5,
+			`drawer width ${drawerChecks.drawerWidth} must stay <= 85vw (${drawerChecks.viewportWidth * 0.85})`,
+		);
+		assert.ok(
+			drawerChecks.enlargedDrawerWidth <= drawerChecks.viewportWidth * 0.85 + 0.5,
+			`enlarged-font drawer width ${drawerChecks.enlargedDrawerWidth} must stay <= 85vw (${drawerChecks.viewportWidth * 0.85})`,
+		);
+		assert.equal(drawerChecks.sidebarOverflow, false, "sidebar inside drawer must not overflow horizontally at enlarged font");
+
+		// Close drawer -> open PhoneMenu -> tap [data-bots-phone-profile] inside <li> -> reaches My profile + Chat text size in 1 tap
+		await page.browser.evaluate<void>(`history.back()`);
+		await page.browser.wait(`document.querySelector("[data-bots-drawer]") === null`);
+		await page.browser.click("[data-phone-menu]");
+		await page.browser.wait(`document.querySelector("[data-phone-navigation] [data-bots-phone-profile]") !== null`);
+		const profileRowHtml = await page.browser.evaluate<{ inLi: boolean; directUnderUl: boolean }>(`(() => {
+			const el = document.querySelector("[data-phone-navigation] [data-bots-phone-profile]");
+			const li = el?.closest("li");
+			return { inLi: li !== null, directUnderUl: li?.parentElement?.tagName === "UL" };
+		})()`);
+		assert.equal(profileRowHtml.inLi, true, "shared phone menu Bots profile entry must render inside <li>");
+		assert.equal(profileRowHtml.directUnderUl, true, "ChoiceRow must not be double-wrapped in nested <li><li>");
+
+		await page.browser.click("[data-bots-phone-profile]");
+		await page.browser.wait(`document.querySelector('[data-me-shown="bots-profile"]') !== null`);
+		await page.browser.wait(`document.querySelector("[data-phone-navigation]") === null`);
+		await page.browser.wait(
+			`(() => { const p = document.querySelector('[data-me-shown="bots-profile"]'); const o = document.querySelector('[data-bots-chat-text-size-option="18"]'); if (!p || !o) return false; const r = o.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && p.getAnimations({ subtree: true }).every((a) => a.playState !== "running"); })()`,
+		);
+		await page.browser.click('[data-bots-chat-text-size-option="18"]');
+		await page.browser.wait(`document.querySelector('[data-chat-text-size="18"]') !== null`);
+	});
+
+	it("syncs mobile BotsHome unread-only filter with BotsSidebar and avoids overflow at 390x844 and 320x568 including 99+ and Vietnamese labels", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		let unreadBotSession: SessionId | undefined;
+		page = await openPage(
+			{
+				plugins: [ROOT, TEST_MODEL_PROVIDER],
+				viewport: PHONE,
+				ownServer: "mobile home unread sync",
+				as: async (server, ctx) => {
+					const owner = await machineOwner(server, ctx);
+					const pi = await server.host.root(async (r) => (await r.get(Things, {})).pi({}, r), ctx);
+					const provider = await testModelProvider(
+						server,
+						{ workspace: pi, by: owner, script: ["Unread reply ready!"] },
+						ctx,
+					);
+					await (await server.client(owner, ctx)).root(async (r) => {
+						const creator = await r.get(BotCreator, {});
+						const unreadBot = await creator.createBot(
+							{
+								name: "Unread Helper",
+								role: "Has new reply",
+								model: { provider, model: ids.model("faux-1"), thinking: "off" },
+							},
+							r,
+						);
+						unreadBotSession = unreadBot.session;
+						await creator.createBot({ name: "Quiet Helper", role: "No unread" }, r);
+
+						// Mark readAt=1 before bot replies so answeredAt > readAt > 0 -> unread status
+						const marks = await r.get(MyMarks, {});
+						await marks.set(
+							{ workspace: unreadBot.session, row: unreadBot.session as never, mark: "pi.sessions.read-at", value: 1 },
+							r,
+						);
+						const tl = await r.get(ThingsList, { workspace: unreadBot.session, kind: AgentKind.name, from: "" });
+						const [row] = (await until(tl.list, (l) => l.rows.length > 0, within("agent", r))).rows;
+						const agent = await r.get(AgentKind.contract, {
+							workspace: unreadBot.session,
+							thing: idOf(AgentKind, row!)!,
+						});
+						const main = (await until(agent.main, (k) => k !== null, within("main", r)))!;
+						const feed = await r.get(AgentConversation, { session: unreadBot.session, conversation: main });
+						await withTicks(feed, "send")!.submit(
+							{ parts: ["Ping"], whenBusy: "steer", requestId: uuidv7() },
+							r,
+						);
+						await until(
+							withTicks(feed, "read")!.view,
+							(v) => JSON.stringify(v).includes("Unread reply ready!"),
+							within("reply", r),
+						);
+					}, ctx);
+					return owner;
+				},
+			},
+			context,
+		);
+		assert.ok(unreadBotSession !== undefined);
+
+		await page.open(BOTS_HOME);
+		await page.browser.wait(`document.querySelector("[data-bots-mobile-home]") !== null`);
+		await page.browser.wait(`document.querySelector("[data-bots-home-unread-toggle]") !== null`);
+		await page.browser.wait(`(document.querySelector("[data-bots-home-unread-count]")?.textContent ?? "") === "1"`);
+
+		// 1. Toggle unread-only on BotsHome -> hides Quiet Helper, keeps Unread Helper, syncs pressed state to BotsSidebar
+		await page.browser.click("[data-bots-home-unread-toggle]");
+		await page.browser.wait(
+			`!(document.querySelector("[data-bots-mobile-home]")?.textContent ?? "").includes("Quiet Helper")`,
+		);
+		const homeFilteredText = await page.browser.evaluate<string>(
+			`document.querySelector("[data-bots-mobile-home]")?.textContent ?? ""`,
+		);
+		assert.ok(homeFilteredText.includes("Unread Helper"));
+
+		await page.browser.click('button[aria-label="Open sidebar"]');
+		await page.browser.wait(`document.querySelector("[data-bots-drawer]") !== null`);
+		const sidebarPressed = await page.browser.evaluate<string | null>(
+			`document.querySelector("[data-bots-drawer] [data-bots-unread-toggle]")?.getAttribute("aria-pressed") ?? null`,
+		);
+		assert.equal(sidebarPressed, "true", "BotsSidebar unread toggle must sync when toggled on BotsHome");
+
+		// Un-toggle inside BotsSidebar -> BotsHome restores Quiet Helper when drawer closes
+		await page.browser.click("[data-bots-drawer] [data-bots-unread-toggle]");
+		await page.browser.evaluate<void>(`history.back()`);
+		await page.browser.wait(`document.querySelector("[data-bots-drawer]") === null`);
+		await page.browser.wait(
+			`(document.querySelector("[data-bots-mobile-home]")?.textContent ?? "").includes("Quiet Helper")`,
+		);
+
+		// 2. Mark Unread Helper read -> toggling unread-only on BotsHome shows clean empty state + reset (no templates)
+		await asOwner(page, async (ctx) => {
+			const marks = await ctx.get(MyMarks, {});
+			await marks.set(
+				{
+					workspace: unreadBotSession!,
+					row: unreadBotSession! as never,
+					mark: "pi.sessions.read-at",
+					value: Date.now() + 60_000,
+				},
+				ctx,
+			);
+		});
+		await page.browser.wait(`document.querySelector("[data-bots-home-unread-count]") === null`);
+		await page.browser.click("[data-bots-home-unread-toggle]");
+		await page.browser.wait(`document.querySelector("[data-bots-home-unread-empty]") !== null`);
+		const emptyStateChecks = await page.browser.evaluate<{
+			hasReset: boolean;
+			showsTemplates: boolean;
+			overflow390: boolean;
+		}>(`({
+			hasReset: document.querySelector("[data-bots-home-unread-reset]") !== null,
+			showsTemplates: (document.querySelector("[data-bots-mobile-home]")?.textContent ?? "").includes("Pick a ready-made bot"),
+			overflow390: document.documentElement.scrollWidth > window.innerWidth + 1,
+		})`);
+		assert.equal(emptyStateChecks.hasReset, true);
+		assert.equal(emptyStateChecks.showsTemplates, false, "unread-empty state must not show starter templates");
+		assert.equal(emptyStateChecks.overflow390, false, "390x844 mobile home must have zero horizontal overflow");
+
+		await page.browser.click("[data-bots-home-unread-reset]");
+		await page.browser.wait(`document.querySelector("[data-bots-home-unread-empty]") === null`);
+
+		// 3. Switch to Vietnamese ("Tạo bot mới") and resize to 320x568 with simulated "99+" count -> zero horizontal overflow
+		await asOwner(page, async (ctx) => {
+			const lc = await ctx.get(LocaleChoice, {});
+			await lc.choose("vi", ctx);
+		});
+		await page.browser.wait(`(document.querySelector("[data-bots-mobile-home]")?.textContent ?? "").includes("Tạo bot mới")`);
+		await page.browser.size({ width: 320, height: 568, phone: true });
+		await page.browser.wait(`window.innerWidth === 320`);
+
+		const overflow320 = await page.browser.evaluate<{
+			docOverflow: boolean;
+			homeOverflow: boolean;
+			badge99Overflow: boolean;
+		}>(`(() => {
+			const home = document.querySelector("[data-bots-mobile-home]");
+			const btn = document.querySelector("[data-bots-home-unread-toggle]");
+			const badge = document.createElement("span");
+			badge.textContent = "99+";
+			btn?.appendChild(badge);
+			const badge99Overflow =
+				document.documentElement.scrollWidth > window.innerWidth + 1 ||
+				(home ? home.scrollWidth > home.clientWidth + 1 : true);
+			badge.remove();
+			return {
+				docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+				homeOverflow: home ? home.scrollWidth > home.clientWidth + 1 : true,
+				badge99Overflow,
+			};
+		})()`);
+		assert.equal(overflow320.docOverflow, false, "320x568 document must not overflow horizontally");
+		assert.equal(overflow320.homeOverflow, false, "320x568 mobileHome with 'Tạo bot mới' must not overflow horizontally");
+		assert.equal(overflow320.badge99Overflow, false, "320x568 mobileHomeHead with 'Tạo bot mới' + '99+' must not overflow");
+	});
+
+	it("passes iOS Safari coarse-pointer audit (16px MeModalRoute input, >=44px touch targets, zero overflow at 320x568)", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		let botSession: SessionId | undefined;
+		page = await openPage(
+			{
+				plugins: [ROOT],
+				viewport: { width: 320, height: 568, phone: true },
+				ownServer: "ios coarse pointer 320px audit",
+				as: machineOwner,
+			},
+			context,
+		);
+		await asOwner(page, async (ctx) => {
+			const creator = await ctx.get(BotCreator, {});
+			const created = await creator.createBot({ name: "Coarse Bot", role: "Touch target check" }, ctx);
+			botSession = created.session;
+		});
+
+		await page.open(BOTS_HOME);
+		await page.browser.wait(`document.querySelector("[data-bots-mobile-home]") !== null`);
+		await page.browser.wait(`(document.body.textContent ?? "").includes("Coarse Bot")`);
+
+		const coarseActive = await page.browser.evaluate<boolean>(`window.matchMedia("(pointer: coarse)").matches`);
+		assert.equal(coarseActive, true, "touch viewport must match (pointer: coarse)");
+
+		// 1. Check quickChatToggle & unreadResetBtn height >= 44px on coarse pointer
+		await page.browser.wait(`document.querySelector('button[aria-expanded]') !== null`);
+		await page.browser.click("[data-bots-home-unread-toggle]");
+		await page.browser.wait(`document.querySelector("[data-bots-home-unread-reset]") !== null`);
+		const homeTouchMetrics = await page.browser.evaluate<{
+			unreadToggleHeight: number;
+			unreadResetHeight: number;
+			quickChatHeight: number;
+		}>(`(() => {
+			const unreadToggle = document.querySelector("[data-bots-home-unread-toggle]");
+			const unreadReset = document.querySelector("[data-bots-home-unread-reset]");
+			const quickChat = Array.from(document.querySelectorAll("[data-bots-mobile-home] button")).find((b) =>
+				(b.textContent ?? "").includes("Quick chat"),
+			);
+			return {
+				unreadToggleHeight: unreadToggle?.getBoundingClientRect().height ?? 0,
+				unreadResetHeight: unreadReset?.getBoundingClientRect().height ?? 0,
+				quickChatHeight: quickChat?.getBoundingClientRect().height ?? 0,
+			};
+		})()`);
+		assert.ok(homeTouchMetrics.unreadToggleHeight >= 44, `unreadToggle must be >= 44px, got ${homeTouchMetrics.unreadToggleHeight}`);
+		assert.ok(homeTouchMetrics.unreadResetHeight >= 44, `unreadResetBtn must be >= 44px, got ${homeTouchMetrics.unreadResetHeight}`);
+		assert.ok(homeTouchMetrics.quickChatHeight >= 44, `quickChatToggle must be >= 44px, got ${homeTouchMetrics.quickChatHeight}`);
+		await page.browser.click("[data-bots-home-unread-reset]");
+
+		// 2. Check drawer width + zero overflow + rowMenuItem >= 44px at 320x568
+		await page.browser.click('button[aria-label="Open sidebar"]');
+		await page.browser.wait(
+			`Math.abs(document.querySelector("[data-bots-drawer]")?.getBoundingClientRect().left ?? 999) < 1`,
+		);
+		await page.browser.click('[data-bots-drawer] button[aria-label="Bot actions"]');
+		await page.browser.wait(`document.querySelector('[data-bots-drawer] [role="menu"]') !== null`);
+		const drawerCoarseChecks = await page.browser.evaluate<{
+			drawerOverflow: boolean;
+			rowMenuItemHeight: number;
+			minNavRowHeight: number;
+			botRowHeight: number;
+			popupPaddingRight: string;
+			popupPaddingBottom: string;
+		}>(`(() => {
+			const panel = document.querySelector("[data-bots-drawer]");
+			const cs = panel ? getComputedStyle(panel) : null;
+			const item = document.querySelector('[data-bots-drawer] [role="menuitem"]');
+			const navBtns = Array.from(document.querySelectorAll('[data-bots-drawer] nav button'));
+			const botBtn = Array.from(document.querySelectorAll('[data-bots-drawer] button')).find((b) =>
+				(b.textContent ?? "").includes("Coarse Bot"),
+			);
+			return {
+				drawerOverflow: panel ? panel.scrollWidth > panel.clientWidth + 1 : true,
+				rowMenuItemHeight: item?.getBoundingClientRect().height ?? 0,
+				minNavRowHeight: navBtns.length > 0 ? Math.min(...navBtns.map((b) => b.getBoundingClientRect().height)) : 0,
+				botRowHeight: botBtn?.getBoundingClientRect().height ?? 0,
+				popupPaddingRight: cs?.paddingRight ?? "",
+				popupPaddingBottom: cs?.paddingBottom ?? "",
+			};
+		})()`);
+		assert.equal(drawerCoarseChecks.drawerOverflow, false, "drawerPanel must not overflow at 320x568");
+		assert.equal(drawerCoarseChecks.popupPaddingRight, "0px", "standalone drawerPanel must reset Elanor right padding");
+		assert.equal(drawerCoarseChecks.popupPaddingBottom, "0px", "standalone drawerPanel must reset Elanor bottom padding");
+		assert.ok(drawerCoarseChecks.rowMenuItemHeight >= 44, `rowMenuItem must be >= 44px, got ${drawerCoarseChecks.rowMenuItemHeight}`);
+		assert.ok(drawerCoarseChecks.minNavRowHeight >= 44, `drawer nav rows must be >= 44px on coarse pointer, got ${drawerCoarseChecks.minNavRowHeight}`);
+		assert.ok(drawerCoarseChecks.botRowHeight >= 44, `drawer botRowTrigger must be >= 44px on coarse pointer, got ${drawerCoarseChecks.botRowHeight}`);
+		await page.browser.evaluate<void>(`history.back()`);
+		await page.browser.wait(`document.querySelector("[data-bots-drawer]") === null`);
+
+		// 3. Check MeModalRoute (.profileSettingsPane input) computed font-size >= 16px on coarse pointer
+		await page.browser.click("[data-account]");
+		await page.browser.wait(
+			`(() => { const r = document.querySelector('[data-me-section="bots-profile"]')?.getBoundingClientRect(); return r !== undefined && r.width > 0 && Math.abs(r.left) < 40; })()`,
+		);
+		await page.browser.click('[data-me-section="bots-profile"]');
+		await page.browser.wait(
+			`(() => { const p = document.querySelector('[data-me-shown="bots-profile"]'); const i = p?.querySelector("input"); return !!p && !!i && i.getBoundingClientRect().width > 0 && p.getAnimations({ subtree: true }).every((a) => a.playState !== "running"); })()`,
+		);
+		const profileInputFontSize = await page.browser.evaluate<number>(
+			`parseFloat(getComputedStyle(document.querySelector('[data-me-shown="bots-profile"] [data-bots-profile-settings] input')).fontSize)`,
+		);
+		assert.ok(profileInputFontSize >= 16, `MeModalRoute .profileSettingsPane input must be >= 16px, got ${profileInputFontSize}px`);
+		await page.browser.evaluate<void>(`history.back()`);
+		await page.browser.wait(`document.querySelector('[data-me-shown="bots-profile"]') === null`);
+
+		// 4. Open Coarse Bot -> check welcomeChip >= 44px, memoryToast at 320px (Undo/Close >= 44px & zero overflow), and BotPanel tabs/chips at 320px
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("[data-bots-mobile-home] button")).find((b) =>
+				(b.textContent ?? "").includes("Coarse Bot"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-welcome]") !== null`);
+		const welcomeChipHeight = await page.browser.evaluate<number>(
+			`document.querySelector("[data-bots-welcome] button")?.getBoundingClientRect().height ?? 0`,
+		);
+		assert.ok(welcomeChipHeight >= 44, `welcomeChip must be >= 44px, got ${welcomeChipHeight}`);
+
+		await asOwner(page, async (ctx) => {
+			const bm = await ctx.get(BotMemoryNotes, { session: botSession! });
+			await bm.add({ text: "A very long memory note that should truncate cleanly in the 320px toast" }, ctx);
+		});
+		await page.browser.wait(`document.querySelector("[data-bots-memory-toast]") !== null`);
+		const toastChecks = await page.browser.evaluate<{
+			undoHeight: number;
+			closeHeight: number;
+			toastRight: number;
+			viewportWidth: number;
+			toastOverflow: boolean;
+		}>(`(() => {
+			const toast = document.querySelector("[data-bots-memory-toast]");
+			const undo = document.querySelector("[data-bots-memory-toast-undo]");
+			const close = toast?.querySelector('button[aria-label="Close"]');
+			return {
+				undoHeight: undo?.getBoundingClientRect().height ?? 0,
+				closeHeight: close?.getBoundingClientRect().height ?? 0,
+				toastRight: toast?.getBoundingClientRect().right ?? 999,
+				viewportWidth: window.innerWidth,
+				toastOverflow: toast ? toast.scrollWidth > toast.clientWidth + 1 : true,
+			};
+		})()`);
+		assert.ok(toastChecks.undoHeight >= 44, `memoryToastUndo must be >= 44px, got ${toastChecks.undoHeight}`);
+		assert.ok(toastChecks.closeHeight >= 44, `memoryToastClose must be >= 44px, got ${toastChecks.closeHeight}`);
+		assert.ok(toastChecks.toastRight <= toastChecks.viewportWidth + 1, "memoryToast must fit inside 320px viewport");
+		assert.equal(toastChecks.toastOverflow, false, "memoryToast must not overflow horizontally at 320px");
+
+		// Open BotPanel -> check panelTabs height === 44 & zero overflow, pickerChip >= 44, memoryRemoveBtn >= 44
+		await page.browser.evaluate<void>(`document.querySelector('button[aria-label="Bot info"]')?.click()`);
+		await page.browser.wait(`document.querySelector("[data-bots-panel]") !== null`);
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("[data-bots-panel] button")).find((b) =>
+				(b.textContent ?? "").includes("Shape"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-panel] button[aria-pressed]") !== null`);
+		const panelCoarseChecks = await page.browser.evaluate<{
+			minTabHeight: number;
+			maxTabHeight: number;
+			tabsOverflow: boolean;
+			pickerChipHeight: number;
+		}>(`(() => {
+			const tabList = document.querySelector('[data-bots-panel] [role="tablist"]');
+			const tabs = Array.from(document.querySelectorAll('[data-bots-panel] [role="tab"]'));
+			const heights = tabs.map((t) => t.getBoundingClientRect().height);
+			const chip = document.querySelector("[data-bots-panel] button[aria-pressed]");
+			return {
+				minTabHeight: Math.min(...heights),
+				maxTabHeight: Math.max(...heights),
+				tabsOverflow: tabList ? tabList.scrollWidth > tabList.clientWidth + 1 : true,
+				pickerChipHeight: chip?.getBoundingClientRect().height ?? 0,
+			};
+		})()`);
+		assert.ok(panelCoarseChecks.minTabHeight >= 44, `coarse panelTab must be >= 44px, got ${panelCoarseChecks.minTabHeight}`);
+		assert.ok(panelCoarseChecks.maxTabHeight <= 44, `coarse panelTab must remain <= 44px, got ${panelCoarseChecks.maxTabHeight}`);
+		assert.equal(panelCoarseChecks.tabsOverflow, false, "panelTabs must not overflow horizontally at 320px");
+		assert.ok(panelCoarseChecks.pickerChipHeight >= 44, `pickerChip must be >= 44px, got ${panelCoarseChecks.pickerChipHeight}`);
+
+		// Switch to Memory tab -> check memoryRemoveBtn >= 44px
+		await page.browser.evaluate<void>(`(() => {
+			const tab = Array.from(document.querySelectorAll('[data-bots-panel] [role="tab"]')).find((b) =>
+				(b.textContent ?? "").trim() === "Memory",
+			);
+			tab?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector('[data-bots-memory-tab] button[aria-label="Forget note"]') !== null`);
+		const memoryRemoveHeight = await page.browser.evaluate<number>(
+			`document.querySelector('[data-bots-memory-tab] button[aria-label="Forget note"]')?.getBoundingClientRect().height ?? 0`,
+		);
+		assert.ok(memoryRemoveHeight >= 44, `memoryRemoveBtn must be >= 44px, got ${memoryRemoveHeight}`);
 	});
 });

@@ -1,10 +1,13 @@
-import { Drawer } from "@earendil-works/elanor-react";
+import { Drawer, IconButton } from "@earendil-works/elanor-react";
 import { MyMarks, reportError, type SessionId, Workspace, type WorkspaceId, withTicks } from "@earendil-works/pi-roam/v1";
 import {
 	type AppProps,
 	ArrowBackIcon,
+	AutoAwesomeIcon,
 	CheckIcon,
+	ChoiceRow,
 	DescriptionIcon,
+	DockToRightIcon,
 	homePath,
 	HostedView,
 	MenuIcon,
@@ -23,8 +26,15 @@ import {
 	useSheet,
 	useTargetNames,
 } from "@earendil-works/pi-roam/v1/web";
-import { TitleBarItem } from "@earendil-works/pi-roam/v1/web/chrome";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+	MeModalRoute,
+	meRoute,
+	TitleBarItem,
+	usePhoneNavigation,
+	useSharedPhoneBar,
+} from "@earendil-works/pi-roam/v1/web/chrome";
+import { useModalRouteHref } from "@earendil-works/pi-roam/v1/web/kit";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotTemplate } from "../bot-templates.ts";
 import { BotCreator, BotPinned, BotsApp } from "../contract.ts";
 import { messages } from "../messages.ts";
@@ -114,6 +124,48 @@ function HostedThingView({
 	);
 }
 
+function BotsSharedNavigation({
+	drawerOpen,
+	onToggleDrawer,
+}: {
+	readonly drawerOpen: boolean;
+	readonly onToggleDrawer: () => void;
+}) {
+	const { t } = useMessages(messages);
+	const modalHref = useModalRouteHref();
+	const profileHref = modalHref(MeModalRoute, meRoute.format({ kind: "section", name: "bots-profile" }));
+
+	const rail = useMemo(
+		() => (
+			<IconButton
+				aria-expanded={drawerOpen}
+				aria-label={t("openSidebar")}
+				density="default"
+				hierarchy="tertiary"
+				onClick={onToggleDrawer}
+			>
+				<DockToRightIcon />
+			</IconButton>
+		),
+		[drawerOpen, onToggleDrawer, t],
+	);
+
+	const row = useMemo(
+		() => (
+			<ChoiceRow
+				Icon={AutoAwesomeIcon}
+				data={{ "data-bots-phone-profile": "" }}
+				href={profileHref}
+				name={t("phoneMenuBotsProfile")}
+			/>
+		),
+		[profileHref, t],
+	);
+
+	usePhoneNavigation({ rail, row, notice: undefined });
+	return null;
+}
+
 export function BotsAppView(props: AppProps<BotsRouteValue>) {
 	return (
 		<BotsDataProvider>
@@ -127,18 +179,24 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 	const links = useLinks();
 	const host = useHost();
 	const narrow = useNarrowViewport();
+	const shared = useSharedPhoneBar();
 	const sheet = useSheet();
 	const data = useBotsData();
 	const { developerMode } = useDeveloperMode(data.hasPiRoot);
 	const { chatTextSize } = useChatTextSize();
 
 	const [collapsed, setCollapsed] = useState(false);
+	const [unreadOnly, setUnreadOnly] = useState(false);
 	const [desktopPanelOpen, setDesktopPanelOpen] = useState(false);
 	const [modal, setModal] = useState<ModalState>({ kind: "none" });
 	const mainRef = useRef<HTMLElement>(null);
 
 	const drawerOpen = narrow && sheet.isOpen("rail");
 	const panelOpen = narrow ? sheet.isOpen("panel") : desktopPanelOpen;
+	const toggleDrawer = useCallback(() => {
+		if (sheet.isOpen("rail")) sheet.close();
+		else sheet.open("rail");
+	}, [sheet]);
 
 	// Close narrow sheets if viewport widens past phone width so no invisible sheet eats Back.
 	useEffect(() => {
@@ -370,8 +428,11 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 					onOpenWork={() => openRoute(WORK)}
 					onOpenWorkRequest={(request) => openRoute({ kind: "work", request })}
 					onPickTemplate={(template) => setModal({ kind: "create", template })}
+					onResetUnreadOnly={() => setUnreadOnly(false)}
 					onStartedChat={openSession}
+					onToggleUnreadOnly={() => setUnreadOnly((curr) => !curr)}
 					piWorkspace={data.piWorkspace}
+					unreadOnly={unreadOnly}
 				/>
 			);
 			break;
@@ -402,8 +463,11 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 				if (sheet.isOpen("rail")) sheet.close();
 				setModal({ kind: "promote", session, name });
 			}}
+			onResetUnreadOnly={() => setUnreadOnly(false)}
 			onToggleCollapse={() => (narrow ? sheet.close() : setCollapsed((c) => !c))}
 			onTogglePin={(bot) => handleTogglePin(bot).catch((error) => reportError("work.bots.pin", error))}
+			onToggleUnreadOnly={() => setUnreadOnly((curr) => !curr)}
+			unreadOnly={unreadOnly}
 		/>
 	);
 
@@ -419,18 +483,20 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 	return (
 		<BotsConsumerProvider value={!developerMode}>
 			<div className={styles.appShell} data-chat-text-size={chatTextSize}>
-			{narrow && (
+			{shared && narrow ? (
+				<BotsSharedNavigation drawerOpen={drawerOpen} onToggleDrawer={toggleDrawer} />
+			) : narrow ? (
 				<TitleBarItem id="work.bots.menu">
 					<button
 						aria-label={t("openSidebar")}
 						className={styles.iconBtn}
-						onClick={() => (drawerOpen ? sheet.close() : sheet.open("rail"))}
+						onClick={toggleDrawer}
 						type="button"
 					>
 						<MenuIcon />
 					</button>
 				</TitleBarItem>
-			)}
+			) : null}
 
 			{!narrow && sidebar}
 
@@ -443,8 +509,12 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 					swipeDirection="left"
 				>
 					<Drawer.Portal keepMounted>
-						<Drawer.Backdrop className={styles.drawerBackdrop} />
-						<Drawer.Viewport className={styles.drawerViewport}>
+						<Drawer.Backdrop
+							className={shared ? `${styles.drawerBackdrop} ${styles.belowBar}` : styles.drawerBackdrop}
+						/>
+						<Drawer.Viewport
+							className={shared ? `${styles.drawerViewport} ${styles.belowBar}` : styles.drawerViewport}
+						>
 							<Drawer.Popup
 								className={styles.drawerPanel}
 								data-bots-drawer={drawerOpen ? "" : undefined}

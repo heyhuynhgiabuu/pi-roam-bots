@@ -39,6 +39,9 @@ export type SidebarProps = {
 	readonly activeSession: SessionId | undefined;
 	readonly activeRoute: BotsRouteValue["kind"];
 	readonly collapsed: boolean;
+	readonly unreadOnly: boolean;
+	readonly onToggleUnreadOnly: () => void;
+	readonly onResetUnreadOnly: () => void;
 	readonly onToggleCollapse: () => void;
 	readonly onNavigateRoute: (next: BotsRouteValue) => void;
 	readonly onOpenSession: (session: SessionId, openPanel?: boolean) => void;
@@ -183,7 +186,7 @@ function BotSidebarRow({
 	);
 }
 
-function UnreadFilterIcon() {
+export function UnreadFilterIcon() {
 	return (
 		<svg aria-hidden="true" className={styles.svgIcon} fill="none" viewBox="0 0 20 20">
 			<path d="M3.5 5.5h13M6 10h8M8.5 14.5h3" stroke="currentColor" strokeLinecap="round" strokeWidth="1.6" />
@@ -229,6 +232,9 @@ export function BotsSidebar({
 	activeSession,
 	activeRoute,
 	collapsed,
+	unreadOnly,
+	onToggleUnreadOnly,
+	onResetUnreadOnly,
 	onToggleCollapse,
 	onNavigateRoute,
 	onOpenSession,
@@ -242,7 +248,6 @@ export function BotsSidebar({
 }: SidebarProps) {
 	const { t } = useMessages(messages);
 	const [showAllOthers, setShowAllOthers] = useState(false);
-	const [unreadOnly, setUnreadOnly] = useState(false);
 	const [openMenuSession, setOpenMenuSession] = useState<SessionId | undefined>(undefined);
 	const [collapsedSpaces, setCollapsedSpaces] = useState<ReadonlySet<WorkspaceId>>(() => new Set());
 
@@ -368,7 +373,7 @@ export function BotsSidebar({
 						aria-pressed={unreadOnly}
 						className={unreadOnly ? styles.iconBtnActive : styles.iconBtn}
 						data-bots-unread-toggle=""
-						onClick={() => setUnreadOnly((curr) => !curr)}
+						onClick={onToggleUnreadOnly}
 						title={t("unreadOnlyFilter")}
 						type="button"
 					>
@@ -428,7 +433,7 @@ export function BotsSidebar({
 							aria-pressed={unreadOnly}
 							className={unreadOnly ? styles.unreadToggleBtnActive : styles.unreadToggleBtn}
 							data-bots-unread-toggle=""
-							onClick={() => setUnreadOnly((curr) => !curr)}
+							onClick={onToggleUnreadOnly}
 							title={t("unreadOnlyFilter")}
 							type="button"
 						>
@@ -469,7 +474,7 @@ export function BotsSidebar({
 						<button
 							className={styles.unreadResetBtn}
 							data-bots-unread-reset=""
-							onClick={() => setUnreadOnly(false)}
+							onClick={onResetUnreadOnly}
 							type="button"
 						>
 							{t("unreadShowAll")}

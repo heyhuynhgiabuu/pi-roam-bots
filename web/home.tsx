@@ -7,9 +7,10 @@ import { formatBotStatusSubtitle } from "../bot-status.ts";
 import { BOT_TEMPLATES, type BotTemplate } from "../bot-templates.ts";
 import { messages } from "../messages.ts";
 import { BotMascot } from "./bot-mascot.tsx";
-import { type BotItem, groupBotsBySpace } from "./bots-data.ts";
+import { type BotItem, filterUnreadBots, groupBotsBySpace, isBotNeedsAttention } from "./bots-data.ts";
 import styles from "./bots.module.css";
 import { type BotsInbox, formatRequestTitle } from "./inbox-hook.ts";
+import { UnreadFilterIcon } from "./sidebar.tsx";
 
 function BotCard({
 	bot,
@@ -144,6 +145,9 @@ export function BotsHome({
 	botsBySession,
 	inbox,
 	narrow,
+	unreadOnly,
+	onToggleUnreadOnly,
+	onResetUnreadOnly,
 	onOpenBot,
 	onNewBot,
 	onPickTemplate,
@@ -160,6 +164,9 @@ export function BotsHome({
 	readonly botsBySession: ReadonlyMap<SessionId, BotItem>;
 	readonly inbox: BotsInbox;
 	readonly narrow: boolean;
+	readonly unreadOnly: boolean;
+	readonly onToggleUnreadOnly: () => void;
+	readonly onResetUnreadOnly: () => void;
 	readonly onOpenBot: (session: SessionId) => void;
 	readonly onNewBot: () => void;
 	readonly onPickTemplate: (template: BotTemplate) => void;
@@ -175,13 +182,18 @@ export function BotsHome({
 		? BOT_TEMPLATES
 		: BOT_TEMPLATES.filter((item) => item.consumer || item.id === "web-scout");
 
-	const spaceGroups = groupBotsBySpace(bots, {
+	const unreadCount = bots.filter(isBotNeedsAttention).length;
+	const visibleBots = narrow && unreadOnly ? filterUnreadBots(bots) : bots;
+
+	const groupOptions = {
 		piWorkspace,
 		defaultTargetWorkspace: defaultWorkspace,
 		myBotsLabel: t("myBots"),
 		sharedBotsLabel: t("sharedBots"),
-	});
-	const showSpaceGroups = spaceGroups.length > 1;
+	};
+	const allSpaceGroups = groupBotsBySpace(bots, groupOptions);
+	const spaceGroups = narrow && unreadOnly ? groupBotsBySpace(visibleBots, groupOptions) : allSpaceGroups;
+	const showSpaceGroups = allSpaceGroups.length > 1;
 
 	const renderMobileBotRow = (bot: BotItem) => (
 		<button
@@ -211,6 +223,22 @@ export function BotsHome({
 					</Heading>
 					<div className={styles.mobileHomeActions}>
 						<button
+							aria-label={t("unreadOnlyFilter")}
+							aria-pressed={unreadOnly}
+							className={unreadOnly ? styles.unreadToggleBtnActive : styles.unreadToggleBtn}
+							data-bots-home-unread-toggle=""
+							onClick={onToggleUnreadOnly}
+							title={t("unreadOnlyFilter")}
+							type="button"
+						>
+							<UnreadFilterIcon />
+							{unreadCount > 0 && (
+								<span className={styles.unreadToggleCount} data-bots-home-unread-count="">
+									{unreadCount > 99 ? "99+" : unreadCount}
+								</span>
+							)}
+						</button>
+						<button
 							aria-label={t("searchTitle")}
 							className={styles.iconBtn}
 							data-bots-search-trigger=""
@@ -235,7 +263,19 @@ export function BotsHome({
 					onOpenWorkRequest={onOpenWorkRequest}
 				/>
 
-				{showSpaceGroups ? (
+				{unreadOnly && visibleBots.length === 0 ? (
+					<div className={styles.unreadEmpty} data-bots-home-unread-empty="">
+						<span className={styles.unreadEmptyText}>{t("unreadEmptyTitle")}</span>
+						<button
+							className={styles.unreadResetBtn}
+							data-bots-home-unread-reset=""
+							onClick={onResetUnreadOnly}
+							type="button"
+						>
+							{t("unreadShowAll")}
+						</button>
+					</div>
+				) : showSpaceGroups ? (
 					<div className={styles.homeSpaceSections}>
 						{spaceGroups.map((group) => (
 							<section className={styles.mobileContactList} data-bots-space-group={group.label} key={group.key}>
@@ -246,9 +286,9 @@ export function BotsHome({
 					</div>
 				) : (
 					<div className={styles.mobileContactList}>
-						{bots.map(renderMobileBotRow)}
+						{visibleBots.map(renderMobileBotRow)}
 
-						{bots.length === 0 && canCreateBot && (
+						{visibleBots.length === 0 && canCreateBot && (
 							<>
 								<Text className={styles.sectionTitle}>{t("templatesLabel")}</Text>
 								{visibleTemplates.map((template) => (

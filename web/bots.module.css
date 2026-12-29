@@ -11,8 +11,10 @@
 	display: flex;
 	flex-direction: column;
 	inline-size: 16.5rem;
+	min-inline-size: 0;
 	flex-shrink: 0;
 	block-size: 100%;
+	overflow: hidden;
 	border-inline-end: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
 	background: var(--semantic-color-background-surface);
 }
@@ -63,15 +65,35 @@
 .compactBotActive { background: var(--semantic-color-background-fill-ghost-neutral-active); }
 .sidebarScroll {
 	flex: 1;
+	min-inline-size: 0;
 	min-block-size: 0;
+	overflow-x: hidden;
 	overflow-y: auto;
-	padding: 0.625rem 0.5rem;
+	padding: 0.625rem 0.5rem calc(0.625rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+	scroll-padding-bottom: calc(0.625rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
 	display: flex;
 	flex-direction: column;
 	gap: 0.75rem;
 }
-.sectionHeader { display: flex; align-items: center; justify-content: space-between; padding-inline: 0.5rem 0.25rem; }
-.sectionTitle { color: var(--semantic-color-text-secondary); font: var(--semantic-typography-ui-tertiary); letter-spacing: 0.01em; }
+.sidebar:has(> .sidebarFoot) .sidebarScroll {
+	padding-block-end: 0.625rem;
+	scroll-padding-bottom: 0.625rem;
+}
+.sectionHeader {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.25rem;
+	min-inline-size: 0;
+	padding-inline: 0.5rem 0.25rem;
+}
+.sectionTitle {
+	min-inline-size: 0;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-tertiary);
+	letter-spacing: 0.01em;
+}
 .iconBtn {
 	display: inline-flex;
 	align-items: center;
@@ -309,12 +331,15 @@
 .showMoreBtn:hover { color: var(--semantic-color-text-primary); }
 .sidebarFoot {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
+	gap: 0.25rem;
+	min-inline-size: 0;
 	padding: 0.5rem 0.625rem calc(0.5rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
 	border-block-start: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
 }
-.footGroup { display: flex; align-items: center; gap: 0.25rem; }
+.footGroup { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; min-inline-size: 0; }
 .mainArea {
 	flex: 1;
 	min-inline-size: 0;
@@ -433,7 +458,9 @@
 	align-items: center;
 	justify-content: space-between;
 	gap: 0.75rem;
-	padding: 0.4375rem 0.875rem;
+	padding-block: 0.4375rem;
+	padding-left: max(0.875rem, var(--safe-area-inset-left, env(safe-area-inset-left, 0px)));
+	padding-right: max(0.875rem, var(--safe-area-inset-right, env(safe-area-inset-right, 0px)));
 	border-block-end: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
 	background: var(--semantic-color-background-surface);
 }
@@ -526,6 +553,7 @@
 	min-block-size: 0;
 	overflow-y: auto;
 	padding: 0.75rem 1rem calc(1.25rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+	scroll-padding-bottom: calc(1.25rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
 	display: flex;
 	flex-direction: column;
 	gap: 0.875rem;
@@ -534,13 +562,16 @@
 	display: flex;
 	flex-direction: column;
 	gap: 0.875rem;
-	padding-block-end: calc(1rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+	padding-block-end: 1rem;
+	scroll-padding-bottom: 1rem;
 }
 .panelTabs {
 	flex-shrink: 0;
 	display: flex;
 	align-items: stretch;
 	gap: 0.25rem;
+	min-inline-size: 0;
+	max-inline-size: 100%;
 	padding: 0.1875rem;
 	border-radius: var(--semantic-dimension-radius-medium);
 	background: var(--semantic-color-background-canvas);
@@ -548,6 +579,7 @@
 .panelTab,
 .panelTabActive {
 	flex: 1 1 auto;
+	min-inline-size: 0;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
@@ -559,7 +591,14 @@
 	color: var(--semantic-color-text-secondary);
 	font: var(--semantic-typography-ui-tertiary);
 	white-space: nowrap;
+	overflow: hidden;
 	cursor: pointer;
+}
+.panelTabLabel {
+	min-inline-size: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 .panelTab:hover { color: var(--semantic-color-text-primary); }
 .panelTabActive { background: var(--semantic-color-background-fill-ghost-neutral-active); color: var(--semantic-color-text-primary); }
@@ -595,13 +634,21 @@
 	flex: 1;
 	min-block-size: 0;
 	overflow-y: auto;
-	padding: 1.5rem;
+	padding-block: 1.5rem calc(1.5rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+	padding-left: max(1.5rem, var(--safe-area-inset-left, env(safe-area-inset-left, 0px)));
+	padding-right: max(1.5rem, var(--safe-area-inset-right, env(safe-area-inset-right, 0px)));
+	scroll-padding-bottom: calc(1.5rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
 	max-inline-size: 52rem;
 	inline-size: 100%;
+	box-sizing: border-box;
 	margin-inline: auto;
 	display: flex;
 	flex-direction: column;
 	gap: 1rem;
+}
+.mainArea:has(> .mobileTabBar) .pageRoot {
+	padding-block-end: 1.5rem;
+	scroll-padding-bottom: 1.5rem;
 }
 .pageHeader { display: flex; align-items: center; justify-content: space-between; gap: 0.625rem; flex-wrap: wrap; }
 .pageHeaderMain { display: flex; align-items: center; gap: 0.625rem; }
@@ -631,7 +678,13 @@
 }
 .workRowTitle { font: var(--semantic-typography-ui-secondary); color: var(--semantic-color-text-primary); }
 .workRowMeta { font: var(--semantic-typography-ui-tertiary); color: var(--semantic-color-text-secondary); }
-.settingsWrap { flex: 1; min-block-size: 0; overflow-y: auto; }
+.settingsWrap {
+	flex: 1;
+	min-block-size: 0;
+	overflow-y: auto;
+	padding-block-end: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+	scroll-padding-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+}
 .drawerBackdrop {
 	position: fixed;
 	inset: 0;
@@ -647,9 +700,34 @@
 }
 .drawerPanel {
 	position: relative;
+	box-sizing: border-box;
+	padding: 0;
+	padding-block-start: max(
+		var(--safe-area-inset-top, env(safe-area-inset-top, 0px)),
+		calc(var(--titlebar-area-y, 0px) + var(--titlebar-area-height, 0px))
+	);
+	padding-left: var(--safe-area-inset-left, env(safe-area-inset-left, 0px));
+	border: none;
+	border-radius: 0;
+	overflow: hidden;
+	inline-size: min(calc(16.5rem + var(--safe-area-inset-left, env(safe-area-inset-left, 0px))), 85vw);
+	max-inline-size: min(calc(20rem + var(--safe-area-inset-left, env(safe-area-inset-left, 0px))), 85vw);
 	block-size: 100%;
+	background: var(--semantic-color-background-surface);
 	pointer-events: auto;
 	outline: none;
+}
+.drawerPanel .sidebar {
+	inline-size: 100%;
+	max-inline-size: 16.5rem;
+}
+.belowBar {
+	inset-block-start: var(--safe-area-inset-top, 0px);
+	min-block-size: 0;
+}
+.belowBar .drawerPanel {
+	padding-block-start: 0;
+	padding-left: var(--safe-area-inset-left, env(safe-area-inset-left, 0px));
 }
 .drawerPanel[hidden] { display: none; }
 .srOnly {
@@ -717,12 +795,29 @@
 	flex: 1;
 	min-block-size: 0;
 	overflow-y: auto;
-	padding: 0.875rem 0.875rem 1.25rem;
+	padding-block: 0.875rem calc(1.25rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+	padding-left: max(0.875rem, var(--safe-area-inset-left, env(safe-area-inset-left, 0px)));
+	padding-right: max(0.875rem, var(--safe-area-inset-right, env(safe-area-inset-right, 0px)));
+	scroll-padding-bottom: calc(1.25rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
 	display: flex;
 	flex-direction: column;
 	gap: 0.875rem;
 }
-.mobileHomeHead { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.mainArea:has(> .mobileTabBar) .mobileHome {
+	padding-block-end: 1.25rem;
+	scroll-padding-bottom: 1.25rem;
+}
+.mobileHomeHead {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+	min-inline-size: 0;
+}
+.mobileHomeHead > :first-child {
+	min-inline-size: 0;
+}
 .mobileContactList { display: flex; flex-direction: column; gap: 0.375rem; }
 .mobileContactRow {
 	display: flex;
@@ -754,7 +849,9 @@
 	grid-auto-flow: column;
 	grid-auto-columns: minmax(0, 1fr);
 	gap: 0.25rem;
-	padding: 0.375rem 0.5rem calc(0.375rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+	padding-block: 0.375rem calc(0.375rem + var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+	padding-left: max(0.5rem, var(--safe-area-inset-left, env(safe-area-inset-left, 0px)));
+	padding-right: max(0.5rem, var(--safe-area-inset-right, env(safe-area-inset-right, 0px)));
 	border-block-start: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
 	background: var(--semantic-color-background-surface);
 	flex-shrink: 0;
@@ -877,6 +974,9 @@
 	align-items: flex-start;
 	justify-content: space-between;
 	gap: 0.5rem;
+	min-inline-size: 0;
+	max-inline-size: 100%;
+	box-sizing: border-box;
 	padding: 0.5rem 0.625rem;
 	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
 	border-radius: var(--semantic-dimension-radius-medium);
@@ -911,6 +1011,7 @@
 }
 .memoryEditActions {
 	display: flex;
+	flex-wrap: wrap;
 	justify-content: flex-end;
 	gap: 0.375rem;
 }
@@ -948,6 +1049,7 @@
 	inset-inline: 0.75rem;
 	margin-inline: auto;
 	max-inline-size: 28rem;
+	box-sizing: border-box;
 	z-index: 12;
 	display: flex;
 	align-items: center;
@@ -1108,12 +1210,19 @@
 	cursor: wait;
 }
 
-.sectionActions,
-.mobileHomeActions {
+.sectionActions {
 	display: inline-flex;
 	align-items: center;
 	gap: 0.25rem;
 	flex-shrink: 0;
+}
+.mobileHomeActions {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.25rem;
+	max-inline-size: 100%;
+	min-inline-size: 0;
 }
 
 /* Sticky Back Bar for HostedView */
@@ -1132,7 +1241,9 @@
 	display: flex;
 	align-items: center;
 	gap: 0.625rem;
-	padding: 0.4375rem 0.75rem;
+	padding-block: 0.4375rem;
+	padding-left: max(0.75rem, var(--safe-area-inset-left, env(safe-area-inset-left, 0px)));
+	padding-right: max(0.75rem, var(--safe-area-inset-right, env(safe-area-inset-right, 0px)));
 	border-block-end: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
 	background: var(--semantic-color-background-surface);
 }
@@ -1481,24 +1592,67 @@
 }
 @media (pointer: coarse) {
 	.appShell {
-		--bots-composer-font-size: max(1rem, var(--bots-chat-font-size, 1rem));
+		--bots-composer-font-size: max(16px, 1rem, var(--bots-chat-font-size, 1rem));
 	}
 	.iconBtn,
 	.iconBtnActive,
 	.unreadToggleBtn,
 	.unreadToggleBtnActive,
 	.rowMenuBtn,
-	.rowMenuBtnVisible { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
-	.unreadResetBtn { min-block-size: 2.25rem; padding: 0.375rem 0.75rem; }
-	.thingBackBtn,
-	.homeActionChip { min-block-size: 2.75rem; }
+	.rowMenuBtnVisible,
+	.memoryRemoveBtn,
+	.memoryToastClose,
+	.promoteBtn { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
+	.unreadResetBtn,
 	.pickerChip,
-	.pickerChipActive { min-block-size: 2.25rem; padding: 0.375rem 0.75rem; }
+	.pickerChipActive { min-block-size: 2.75rem; padding: 0.5rem 0.75rem; }
+	.navRow,
+	.navRowActive,
+	.spaceGroupToggle,
+	.otherRowMain,
+	.showMoreBtn,
+	.miniRow,
+	.botRowTrigger,
+	.thingBackBtn,
+	.homeActionChip,
+	.memoryToastUndo,
+	.quickChatToggle,
+	.homeActionMore,
+	.advancedToggle,
+	.rowMenuItem,
+	.rowMenuItemDanger,
+	.welcomeChip { min-block-size: 2.75rem; }
+	.memoryToastUndo,
+	.homeActionMore {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+	}
+	.quickChatToggle,
+	.advancedToggle,
+	.welcomeChip {
+		display: inline-flex;
+		align-items: center;
+	}
+	.rowMenuItem,
+	.rowMenuItemDanger {
+		display: flex;
+		align-items: center;
+	}
+	.panelTab,
+	.panelTabActive {
+		min-block-size: 2.75rem;
+		padding: 0.25rem 0.375rem;
+	}
+	.mobileHomeActions button { min-block-size: 2.75rem; }
 	.select,
 	.nativeInput,
 	.appShell input,
 	.appShell textarea,
 	.appShell select,
+	.profileSettingsPane input,
+	.profileSettingsPane textarea,
+	.profileSettingsPane select,
 	.panelBody input,
 	.panelBody textarea,
 	.panelBody select,
@@ -1514,5 +1668,5 @@
 	.routineSettingsWrap input,
 	.routineSettingsWrap textarea,
 	.routineSettingsWrap select,
-	.searchRoot input { font-size: 1rem; }
+	.searchRoot input { font-size: max(16px, 1rem); }
 }

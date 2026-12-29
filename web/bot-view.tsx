@@ -5,6 +5,7 @@ import {
 	CloseIcon,
 	DockToRightIcon,
 	ErrorLine,
+	InfoIcon,
 	useAction,
 	useHeld,
 	useMessages,
@@ -270,7 +271,7 @@ export function BotSessionView({
 								onClick={onTogglePanel}
 								type="button"
 							>
-								<DockToRightIcon />
+								<InfoIcon />
 							</button>
 						</TitleBarItem>
 					) : (

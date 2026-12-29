@@ -60,6 +60,7 @@ export const messages = botsPlugin.messages({
 		memoryNoFolder: "This bot has no working folder configured for .pi/MEMORY.md.",
 		memoryOverLimit: "Exceeds 4,096 B inline limit — work.memory will compress into an index.",
 		profileSectionTitle: "My profile",
+		phoneMenuBotsProfile: "Bots profile & text size",
 		profileSectionIntro:
 			"Facts your private bots should know about you (city, family, tastes, style). Never shared with shared/family bots.",
 		profileEmpty: "No personal notes yet. Add a few lines so every new private bot already understands you.",
@@ -288,6 +289,7 @@ export const messages = botsPlugin.messages({
 		memoryNoFolder: "Bot này chưa có thư mục làm việc cho .pi/MEMORY.md.",
 		memoryOverLimit: "Vượt giới hạn 4.096 B — hệ thống sẽ tự nén gọn.",
 		profileSectionTitle: "Hồ sơ của tôi",
+		phoneMenuBotsProfile: "Hồ sơ Bots & cỡ chữ",
 		profileSectionIntro:
 			"Những điều mọi bot riêng tư nên biết về bạn (nơi sống, gia đình, khẩu vị, gu nói chuyện). Không bao giờ tự đưa vào bot dùng chung.",
 		profileEmpty: "Chưa có ghi chú cá nhân nào. Thêm vài dòng để mọi bot mới tạo đều hiểu bạn ngay từ đầu.",
