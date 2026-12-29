@@ -1,6 +1,6 @@
 import { Button, Heading, Text } from "@earendil-works/elanor-react";
-import type { SessionId, WorkspaceId } from "@earendil-works/pi-roam/v1";
-import { AddIcon, useMessages } from "@earendil-works/pi-roam/v1/web";
+import type { RequestId, SessionId, WorkspaceId } from "@earendil-works/pi-roam/v1";
+import { AddIcon, SearchIcon, useMessages, useMessageText } from "@earendil-works/pi-roam/v1/web";
 import { StartComposer } from "@earendil-works/pi-roam/v1/web/coding";
 import { useState } from "react";
 import { formatBotStatusSubtitle } from "../bot-status.ts";
@@ -9,6 +9,7 @@ import { messages } from "../messages.ts";
 import { BotMascot } from "./bot-mascot.tsx";
 import { type BotItem, groupBotsBySpace } from "./bots-data.ts";
 import styles from "./bots.module.css";
+import { type BotsInbox, formatRequestTitle } from "./inbox-hook.ts";
 
 function BotCard({
 	bot,
@@ -78,28 +79,94 @@ function TemplateCard({
 	);
 }
 
+function PendingActionStrip({
+	inbox,
+	botsBySession,
+	onOpenWorkRequest,
+	onOpenWork,
+}: {
+	readonly inbox: BotsInbox;
+	readonly botsBySession: ReadonlyMap<SessionId, BotItem>;
+	readonly onOpenWorkRequest: (request: RequestId) => void;
+	readonly onOpenWork: () => void;
+}) {
+	const { t } = useMessages(messages);
+	const text = useMessageText();
+
+	if (inbox.allWaiting.length === 0) return null;
+
+	const visible = inbox.allWaiting.slice(0, 3);
+	const extra = inbox.allWaiting.length - visible.length;
+
+	return (
+		<section aria-label={t("needsAttention")} className={styles.homeActionStrip} data-bots-home-actions="">
+			<div className={styles.homeActionHead}>
+				<Text className={styles.sectionTitle}>{t("needsAttention")}</Text>
+				{(extra > 0 || inbox.overflow) && (
+					<button className={styles.homeActionMore} onClick={onOpenWork} type="button">
+						{inbox.overflow && extra === 0 ? `${inbox.totalCount}+` : `+${extra}`}
+					</button>
+				)}
+			</div>
+			<div className={styles.homeActionList}>
+				{visible.map((req) => {
+					const sessionId = (req.conversation?.session ?? req.workspace) as SessionId;
+					const bot = botsBySession.get(sessionId);
+					const title = formatRequestTitle(req, text, t("requestFallback"));
+					return (
+						<button
+							className={styles.homeActionChip}
+							key={req.request}
+							onClick={() => onOpenWorkRequest(req.request)}
+							type="button"
+						>
+							{bot !== undefined && (
+								<BotMascot avatar={bot.avatar} label={bot.name} size={22} status="needs-answer" />
+							)}
+							<span className={styles.homeActionText}>
+								<span className={styles.homeActionTitle}>{title}</span>
+								{bot !== undefined && <span className={styles.homeActionBot}>{bot.name}</span>}
+							</span>
+						</button>
+					);
+				})}
+			</div>
+		</section>
+	);
+}
+
 export function BotsHome({
 	piWorkspace,
 	defaultWorkspace,
 	canCreateBot,
 	developerMode,
 	bots,
+	botsBySession,
+	inbox,
 	narrow,
 	onOpenBot,
 	onNewBot,
 	onPickTemplate,
 	onStartedChat,
+	onOpenWorkRequest,
+	onOpenWork,
+	onOpenSearch,
 }: {
 	readonly piWorkspace: WorkspaceId | undefined;
 	readonly defaultWorkspace: WorkspaceId | undefined;
 	readonly canCreateBot: boolean;
 	readonly developerMode: boolean;
 	readonly bots: readonly BotItem[];
+	readonly botsBySession: ReadonlyMap<SessionId, BotItem>;
+	readonly inbox: BotsInbox;
 	readonly narrow: boolean;
 	readonly onOpenBot: (session: SessionId) => void;
 	readonly onNewBot: () => void;
 	readonly onPickTemplate: (template: BotTemplate) => void;
 	readonly onStartedChat: (session: SessionId) => void;
+	readonly onOpenWorkRequest: (request: RequestId) => void;
+	readonly onOpenWork: () => void;
+	readonly onOpenSearch: () => void;
 }) {
 	const { t } = useMessages(messages);
 	const [showQuickChat, setShowQuickChat] = useState(false);
@@ -142,12 +209,31 @@ export function BotsHome({
 					<Heading level={2} size={4}>
 						{t("bots")}
 					</Heading>
-					{canCreateBot && (
-						<Button density="compact" hierarchy="primary" iconStart={<AddIcon />} onClick={onNewBot}>
-							{t("newBot")}
-						</Button>
-					)}
+					<div className={styles.mobileHomeActions}>
+						<button
+							aria-label={t("searchTitle")}
+							className={styles.iconBtn}
+							data-bots-search-trigger=""
+							onClick={onOpenSearch}
+							title={t("searchTitle")}
+							type="button"
+						>
+							<SearchIcon />
+						</button>
+						{canCreateBot && (
+							<Button density="compact" hierarchy="primary" iconStart={<AddIcon />} onClick={onNewBot}>
+								{t("newBot")}
+							</Button>
+						)}
+					</div>
 				</div>
+
+				<PendingActionStrip
+					botsBySession={botsBySession}
+					inbox={inbox}
+					onOpenWork={onOpenWork}
+					onOpenWorkRequest={onOpenWorkRequest}
+				/>
 
 				{showSpaceGroups ? (
 					<div className={styles.homeSpaceSections}>
@@ -211,6 +297,13 @@ export function BotsHome({
 
 	return (
 		<div className={styles.homeRoot}>
+			<PendingActionStrip
+				botsBySession={botsBySession}
+				inbox={inbox}
+				onOpenWork={onOpenWork}
+				onOpenWorkRequest={onOpenWorkRequest}
+			/>
+
 			{developerMode && defaultWorkspace !== undefined && (
 				<div className={styles.homeComposer}>
 					<StartComposer onStarted={onStartedChat} place={defaultWorkspace} />

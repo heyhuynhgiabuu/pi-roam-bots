@@ -1,18 +1,17 @@
-import { Button, Input, Text } from "@earendil-works/elanor-react";
+import { Button, Input, SegmentedControl, Text } from "@earendil-works/elanor-react";
 import { PI_WORKSPACE } from "@earendil-works/pi-roam/v1";
-import {
-	CloseIcon,
-	ErrorLine,
-	useAction,
-	useHeld,
-	useMessages,
-	useWorkspace,
-} from "@earendil-works/pi-roam/v1/web";
+import { CloseIcon, ErrorLine, useAction, useHeld, useMessages, useWorkspace } from "@earendil-works/pi-roam/v1/web";
 import { useState } from "react";
 import { MAX_MEMORY_NOTE_CHARS, PersonMemoryNotes } from "../contract.ts";
 import { messages } from "../messages.ts";
 import styles from "./bots.module.css";
-import { useDeveloperMode } from "./consumer-prefs.ts";
+import {
+	CHAT_TEXT_SIZES,
+	type ChatTextSize,
+	parseChatTextSize,
+	useChatTextSize,
+	useDeveloperMode,
+} from "./consumer-prefs.ts";
 
 const NOTES_READ = ["notes"] as const;
 const PI_INFO = ["info"] as const;
@@ -27,6 +26,7 @@ export function ProfileSettingsSection() {
 	const piHold = useWorkspace(PI_WORKSPACE, PI_INFO);
 	const hasPiRoot = piHold.kind === "ready" && piHold.held.data.info.present === true;
 	const { developerMode, canToggle, setDeveloperMode } = useDeveloperMode(hasPiRoot);
+	const { chatTextSize, setChatTextSize } = useChatTextSize();
 	const action = useAction();
 	const [draft, setDraft] = useState("");
 
@@ -95,6 +95,29 @@ export function ProfileSettingsSection() {
 					))}
 				</ul>
 			)}
+
+			<div className={styles.textSizeCard} data-bots-chat-text-size-setting="">
+				<span className={styles.textSizeLabel}>{t("chatTextSizeLabel")}</span>
+				<SegmentedControl.Root<`${ChatTextSize}`>
+					aria-label={t("chatTextSizeLabel")}
+					density="compact"
+					onValueChange={([next]) => {
+						if (next !== undefined) setChatTextSize(parseChatTextSize(next));
+					}}
+					value={[`${chatTextSize}`]}
+				>
+					{CHAT_TEXT_SIZES.map((size) => (
+						<SegmentedControl.Item
+							aria-label={t("chatTextSizeOptionAria", size)}
+							data-bots-chat-text-size-option={size}
+							key={size}
+							value={`${size}`}
+						>
+							{`${size}px`}
+						</SegmentedControl.Item>
+					))}
+				</SegmentedControl.Root>
+			</div>
 
 			{canToggle && (
 				<div className={styles.devModeCard}>

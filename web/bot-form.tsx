@@ -121,6 +121,8 @@ export function BotFormSheet(props: BotFormProps) {
 	const [machine, setMachine] = useState<MachineId | "">("");
 	const [folder, setFolder] = useState("");
 	const [showAdvanced, setShowAdvanced] = useState(false);
+	const [showLook, setShowLook] = useState(false);
+	const [showPersonality, setShowPersonality] = useState(false);
 	const [validationError, setValidationError] = useState<string>();
 
 	const creatorHold = useHeld(BotCreator, {}, []);
@@ -287,26 +289,74 @@ export function BotFormSheet(props: BotFormProps) {
 					<NewBotModelField label={t("modelLabel")} onChange={setModel} value={model} workspace={effectiveSpace} />
 				)}
 
-				{props.mode === "create" && (
-					<label className={styles.field}>
-						<span className={styles.fieldLabel}>{t("personaLabel")}</span>
-						<TextArea
-							onValueChange={(value) => setPersona(value)}
-							placeholder={t("personaPlaceholder")}
-							rows={4}
-							value={persona}
-						/>
-					</label>
-				)}
+				{props.mode === "create" &&
+					(props.developerMode ? (
+						<label className={styles.field}>
+							<span className={styles.fieldLabel}>{t("personaLabel")}</span>
+							<TextArea
+								onValueChange={(value) => setPersona(value)}
+								placeholder={t("personaPlaceholder")}
+								rows={4}
+								value={persona}
+							/>
+						</label>
+					) : (
+						<div className={styles.advancedBlock}>
+							<button
+								aria-expanded={showPersonality}
+								className={styles.advancedToggle}
+								data-bots-toggle-personality=""
+								onClick={() => setShowPersonality((open) => !open)}
+								type="button"
+							>
+								{t("customizePersonality")}
+							</button>
+							{showPersonality && (
+								<label className={styles.field}>
+									<span className={styles.fieldLabel}>{t("personaLabel")}</span>
+									<TextArea
+										onValueChange={(value) => setPersona(value)}
+										placeholder={t("personaPlaceholder")}
+										rows={4}
+										value={persona}
+									/>
+								</label>
+							)}
+						</div>
+					))}
 
-				<AvatarPicker
-					color={color}
-					expression={expression}
-					onColor={setColor}
-					onExpression={setExpression}
-					onShape={setShape}
-					shape={shape}
-				/>
+				{props.developerMode ? (
+					<AvatarPicker
+						color={color}
+						expression={expression}
+						onColor={setColor}
+						onExpression={setExpression}
+						onShape={setShape}
+						shape={shape}
+					/>
+				) : (
+					<div className={styles.advancedBlock}>
+						<button
+							aria-expanded={showLook}
+							className={styles.advancedToggle}
+							data-bots-toggle-look=""
+							onClick={() => setShowLook((open) => !open)}
+							type="button"
+						>
+							{t("customizeLook")}
+						</button>
+						{showLook && (
+							<AvatarPicker
+								color={color}
+								expression={expression}
+								onColor={setColor}
+								onExpression={setExpression}
+								onShape={setShape}
+								shape={shape}
+							/>
+						)}
+					</div>
+				)}
 
 				{props.mode === "create" && props.developerMode && (
 					<div className={styles.advancedBlock}>

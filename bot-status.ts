@@ -196,6 +196,25 @@ export function formatBotStatusSubtitle(status: Pick<BotStatus, "detail">, t: Bo
 	}
 }
 
+export type RelativeTimeTranslator = {
+	(key: "timeJustNow" | "timeYesterday"): string;
+	(key: "timeMinutesAgo" | "timeHoursAgo" | "timeDaysAgo", count: number): string;
+};
+
+/** Formats an epoch timestamp into a concise localized relative label. */
+export function formatRelativeTime(timestampMs: number, nowMs: number, t: RelativeTimeTranslator): string {
+	if (timestampMs <= 0) return t("timeJustNow");
+	const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
+	if (diffSec < 60) return t("timeJustNow");
+	const diffMin = Math.floor(diffSec / 60);
+	if (diffMin < 60) return t("timeMinutesAgo", diffMin);
+	const diffHours = Math.floor(diffMin / 60);
+	if (diffHours < 24) return t("timeHoursAgo", diffHours);
+	const diffDays = Math.floor(diffHours / 24);
+	if (diffDays === 1) return t("timeYesterday");
+	return t("timeDaysAgo", diffDays);
+}
+
 export function deriveBotStatus(
 	session: SessionRowLike | undefined,
 	waitingCount: number,

@@ -1,6 +1,40 @@
-import { RequestInbox, type RequestView, type SessionId } from "@earendil-works/pi-roam/v1";
+import { type MessageData, RequestInbox, type RequestView, type SessionId } from "@earendil-works/pi-roam/v1";
 import { PageConnection, useAction, useHeld, useRegistry } from "@earendil-works/pi-roam/v1/web";
 import { useCallback, useEffect, useState } from "react";
+
+export function formatRequestTitle(
+	req: Pick<RequestView, "description" | "title">,
+	formatMessage: (data: MessageData) => string,
+	fallback: string,
+): string {
+	if (req.description) return req.description;
+	if (req.title === undefined) return fallback;
+	return typeof req.title === "string" ? req.title : formatMessage(req.title);
+}
+
+export function filterInboxForMode(
+	inbox: BotsInbox,
+	options: {
+		readonly developerMode: boolean;
+		readonly botsBySession: ReadonlyMap<SessionId, unknown>;
+	},
+): BotsInbox {
+	if (options.developerMode) return inbox;
+	const allWaiting = inbox.allWaiting.filter((req) =>
+		options.botsBySession.has((req.conversation?.session ?? req.workspace) as SessionId),
+	);
+	const waitingBySession = new Map<SessionId, readonly RequestView[]>();
+	for (const [session, rows] of inbox.waitingBySession) {
+		if (options.botsBySession.has(session)) waitingBySession.set(session, rows);
+	}
+	return {
+		...inbox,
+		totalCount: allWaiting.length,
+		overflow: inbox.overflow && allWaiting.length > 0,
+		allWaiting,
+		waitingBySession,
+	};
+}
 
 const READ = ["revision"] as const;
 const PAGE_LIMIT = 100;

@@ -1,23 +1,39 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { afterEach, describe, it } from "node:test";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	BACKGROUND_CONTEXT as context,
 	type Ctx,
+	defineSummary,
+	EpochMs,
 	idOf,
+	int,
+	obj,
+	opt,
 	type PiRoamPrincipal,
+	plugin,
 	type SessionId,
+	sessionOf,
+	str,
 	ThingsList,
 	until,
+	viewer,
 	Workspace,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { CodingApp, Project } from "@earendil-works/pi-roam/v1/coding";
 import { WidgetKind } from "@earendil-works/pi-roam/v1/html-widgets";
+import { DocumentKind } from "@earendil-works/pi-roam/v1/markdown-documents";
+import { InstructionsKind } from "@earendil-works/pi-roam/v1/prompt";
+import { SessionSearch } from "@earendil-works/pi-roam/v1/search";
 import { makeThing, makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
-import { AgentKind } from "@earendil-works/pi-roam/v1/sessions";
+import { AgentKind, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	BROWSER_SKIP,
+	callAnswer,
 	DESKTOP,
 	ids,
 	type OpenedPage,
@@ -29,12 +45,181 @@ import {
 	testModelProvider,
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
-import { BotCreator, BotMemory, BotMemoryNotes, BotsApp } from "../contract.ts";
+import { BOT_TEMPLATES } from "../bot-templates.ts";
+import { AUTOMATION_KIND, BotCreator, BotMemory, BotMemoryNotes, BotsApp, REMEMBER_TOOL_NAME } from "../contract.ts";
+import { DAILY_MINUTES } from "../routine-schedule.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const BOTS_HOME = `/?app=${BotsApp}`;
 
 let page: OpenedPage | undefined;
+const tempDirs: string[] = [];
+
+const STUB_AUTO_PLUGIN = plugin("badlogic.automation");
+const STUB_AUTO_MESSAGES = STUB_AUTO_PLUGIN.messages({
+	en: { kindTitle: "Schedule", tickRead: "Read" },
+	vi: { kindTitle: "Lịch", tickRead: "Xem" },
+});
+const StubScheduleSummary = defineSummary({
+	version: 1,
+	schema: obj({ rank: int(), nextAt: int() }),
+	fields: ["rank", "nextAt"],
+});
+const StubScheduleKind = STUB_AUTO_PLUGIN.thing("schedule", {
+	version: 1,
+	make: { atLeast: viewer },
+	input: obj({ task: str(), every: int(), first: opt(EpochMs) }),
+	state: {
+		task: str(),
+		timing: obj({ every: int(), first: opt(EpochMs) }),
+		wakes: int(),
+	},
+	methods: {},
+	ticks: {
+		read: {
+			label: STUB_AUTO_MESSAGES.message("tickRead"),
+			gives: ["task", "timing", "wakes"],
+			atLeast: viewer,
+		},
+	},
+	summary: StubScheduleSummary,
+});
+
+function createStubAutomationPlugin(): string {
+	const parentDir = mkdtempSync(join(tmpdir(), "stub-auto-root-"));
+	tempDirs.push(parentDir);
+	symlinkSync(join(ROOT, "node_modules"), join(parentDir, "node_modules"), "dir");
+	const dir = join(parentDir, "stub-auto");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		join(dir, "plugin.json"),
+		JSON.stringify({
+			name: "badlogic.automation",
+			version: "0.1.0",
+			title: "Automation Stub",
+			description: "Stub automation schedule plugin for tests.",
+			requires: ["pi.things", "pi.sessions"],
+		}),
+	);
+	writeFileSync(
+		join(dir, "plugin.ts"),
+		`import { plugin } from "@earendil-works/pi-roam/v1";\nexport const autoPlugin = plugin("badlogic.automation");\n`,
+	);
+	writeFileSync(
+		join(dir, "messages.ts"),
+		`import { autoPlugin } from "./plugin.ts";\nexport const messages = autoPlugin.messages({ en: { kindTitle: "Schedule", tickRead: "Read" }, vi: { kindTitle: "Lịch", tickRead: "Xem" } });\n`,
+	);
+	writeFileSync(
+		join(dir, "contract.ts"),
+		`import { defineSummary, EpochMs, int, obj, opt, str, viewer } from "@earendil-works/pi-roam/v1";
+import { messages } from "./messages.ts";
+import { autoPlugin } from "./plugin.ts";
+
+export const ScheduleSummary = defineSummary({
+	version: 1,
+	schema: obj({ rank: int(), nextAt: int() }),
+	fields: ["rank", "nextAt"],
+});
+
+export const ScheduleKind = autoPlugin.thing("schedule", {
+	version: 1,
+	make: { atLeast: viewer },
+	input: obj({ task: str(), every: int(), first: opt(EpochMs) }),
+	state: {
+		task: str(),
+		timing: obj({ every: int(), first: opt(EpochMs) }),
+		wakes: int(),
+	},
+	methods: {},
+	ticks: {
+		read: {
+			label: messages.message("tickRead"),
+			gives: ["task", "timing", "wakes"],
+			atLeast: viewer,
+		},
+	},
+	summary: ScheduleSummary,
+});
+`,
+	);
+	writeFileSync(
+		join(dir, "server.ts"),
+		`import { constant, defineFacet, EpochMs, int, obj, opt, str } from "@earendil-works/pi-roam/v1";
+import { setRowFacts, Things, thingServer } from "@earendil-works/pi-roam/v1/server";
+import { ScheduleKind } from "./contract.ts";
+import { autoPlugin } from "./plugin.ts";
+
+const ScheduleValue = autoPlugin.thingValue(ScheduleKind, "value", {
+	version: 1,
+	schema: obj({ task: str(), every: int(), first: opt(EpochMs) }),
+	empty: { task: "", every: 0 },
+});
+
+export default defineFacet((host) => {
+	thingServer(host, ScheduleKind, {
+		values: [ScheduleValue],
+		making: async ({ thing, input }, ctx) => {
+			await ScheduleValue.start(
+				thing,
+				{ task: input.task, every: input.every, ...(input.first === undefined ? {} : { first: input.first }) },
+				ctx,
+			);
+		},
+		made: async ({ thing }, ctx) => {
+			await setRowFacts(
+				await ctx.get(Things, {}),
+				ScheduleKind,
+				{ row: thing, summary: { rank: 0, nextAt: Date.now() + 60_000 } },
+				ctx,
+			);
+		},
+		implement: ({ thing, self }) => {
+			const val = ScheduleValue.at(self, thing);
+			return {
+				task: () => self.derive([val.value], ([v]) => v.task),
+				timing: () =>
+					self.derive([val.value], ([v]) => ({
+						every: v.every,
+						...(v.first === undefined ? {} : { first: v.first }),
+					})),
+				wakes: () => constant(0),
+			};
+		},
+	});
+});
+`,
+	);
+	writeFileSync(
+		join(dir, "web.tsx"),
+		`import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
+import { CalendarMonthIcon, thingPage, type ThingSettingsProps } from "@earendil-works/pi-roam/v1/web";
+import { ScheduleKind } from "./contract.ts";
+import { messages } from "./messages.ts";
+
+const READ = ["task", "timing", "wakes"] as const;
+
+function ScheduleSettings({ held }: ThingSettingsProps<typeof ScheduleKind, typeof READ>) {
+	return (
+		<div data-stub-schedule-settings="">
+			<div>{held.data.task}</div>
+			<div>{\`every:\${held.data.timing.every}\`}</div>
+		</div>
+	);
+}
+
+export default defineFacet((_host, self) => {
+	self.contribute(Translations, messages.translations);
+	thingPage(self, ScheduleKind, {
+		title: messages.message("kindTitle"),
+		icon: CalendarMonthIcon,
+		views: [],
+		settings: { component: ScheduleSettings, read: READ },
+	});
+});
+`,
+	);
+	return dir;
+}
 
 async function asOwner<T>(p: OpenedPage, fn: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>): Promise<T> {
 	return (await p.server.client(p.as, context)).root(fn, context);
@@ -43,6 +228,10 @@ async function asOwner<T>(p: OpenedPage, fn: (ctx: Ctx<PiRoamPrincipal>) => Prom
 afterEach(async () => {
 	await page?.close(context);
 	page = undefined;
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 describe("work.bots Chromium E2E", () => {
@@ -1027,5 +1216,961 @@ describe("work.bots Chromium E2E", () => {
 		await page.browser.wait(
 			`(document.querySelector("[data-bots-model-picker]")?.textContent ?? "").toLowerCase().includes("low")`,
 		);
+	});
+
+	it("declutters BotFormSheet in Consumer Mode behind collapsed toggles while preserving template persona on submit", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		page = await openPage(
+			{
+				plugins: [ROOT],
+				viewport: DESKTOP,
+				as: async (server, ctx) => {
+					const owner = await machineOwner(server, ctx);
+					const pi = await server.host.root(async (r) => (await r.get(Things, {})).pi({}, r), ctx);
+					const wifeSpace = await server.host.root(async (r) => {
+						const things = await r.get(Things, {});
+						return (
+							await makeWorkspace(
+								things,
+								Project,
+								{
+									workspace: pi,
+									name: "Vợ",
+									input: { folder: "/tmp", private: true },
+									by: { kind: "person", person: owner.person },
+								},
+								r,
+							)
+						).workspace;
+					}, ctx);
+					return invitedPerson(server, { name: "Vợ", in: [wifeSpace], role: "admin" }, ctx);
+				},
+			},
+			context,
+		);
+
+		await page.open(BOTS_HOME);
+		await page.browser.wait(`document.querySelector('button[aria-label="New bot"]') !== null`);
+		await page.browser.click('button[aria-label="New bot"]');
+		await page.browser.wait(`document.querySelector("[data-bots-toggle-look]") !== null`);
+
+		const initialForm = await page.browser.evaluate<{
+			hasLookToggle: boolean;
+			hasPersonalityToggle: boolean;
+			hasTextarea: boolean;
+			hasShapeChips: boolean;
+		}>(`({
+			hasLookToggle: document.querySelector("[data-bots-toggle-look]") !== null,
+			hasPersonalityToggle: document.querySelector("[data-bots-toggle-personality]") !== null,
+			hasTextarea: document.querySelector("textarea") !== null,
+			hasShapeChips: (document.body.textContent ?? "").includes("Expression"),
+		})`);
+		assert.equal(initialForm.hasLookToggle, true);
+		assert.equal(initialForm.hasPersonalityToggle, true);
+		assert.equal(initialForm.hasTextarea, false, "Consumer create form must collapse persona textarea by default");
+		assert.equal(initialForm.hasShapeChips, false, "Consumer create form must collapse AvatarPicker by default");
+
+		// Pick template chip "Bếp Nhà" and click Create bot in 1 tap without expanding toggles
+		await page.browser.evaluate<void>(`(() => {
+			const chip = Array.from(document.querySelectorAll("button")).find((b) =>
+				(b.textContent ?? "").trim() === "Bếp Nhà",
+			);
+			chip?.click();
+		})()`);
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+				(b.textContent ?? "").trim() === "Create bot",
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-session-header]") !== null`);
+		await page.browser.wait(
+			`(document.querySelector("[data-bots-session-header]")?.textContent ?? "").includes("Bếp Nhà")`,
+		);
+
+		const createdSession = await page.browser.evaluate<string>(`(() => {
+			const matches = location.pathname.match(/[0-9a-f-]{36}/g);
+			return matches && matches.length > 0 ? matches[matches.length - 1] : "";
+		})()`);
+		assert.ok(createdSession.length > 0);
+
+		const savedPersona = await asOwner(page, async (ctx) => {
+			const list = await ctx.get(ThingsList, {
+				workspace: createdSession as SessionId,
+				kind: InstructionsKind.name,
+				from: "",
+			});
+			const own = (await until(list.list, (l) => l.rows.some((r) => r.from === null), within("inst", ctx))).rows.findLast(
+				(r) => r.from === null,
+			)!;
+			const inst = await ctx.get(InstructionsKind.contract, {
+				workspace: createdSession as SessionId,
+				thing: idOf(InstructionsKind, own)!,
+			});
+			return until(withTicks(inst, "read")!.text, (v) => v.length > 0, within("inst text", ctx));
+		});
+		const expectedPersona = BOT_TEMPLATES.find((t) => t.id === "kitchen-chef")!.persona;
+		assert.equal(savedPersona, expectedPersona, "Collapsed template creation must preserve full template persona");
+	});
+
+	it("surfaces AllArtifacts in Reports Library, BotPanel Library, and HostedView sticky Back bar (including DirectSessionRootCollector)", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		page = await openPage(
+			{
+				plugins: [ROOT],
+				viewport: DESKTOP,
+				as: async (server, ctx) => {
+					const owner = await machineOwner(server, ctx);
+					const pi = await server.host.root(async (r) => (await r.get(Things, {})).pi({}, r), ctx);
+					const wifeSpace = await server.host.root(async (r) => {
+						const things = await r.get(Things, {});
+						return (
+							await makeWorkspace(
+								things,
+								Project,
+								{
+									workspace: pi,
+									name: "Vợ",
+									input: { folder: "/tmp", private: true },
+									by: { kind: "person", person: owner.person },
+								},
+								r,
+							)
+						).workspace;
+					}, ctx);
+					const directBot = await (await server.client(owner, ctx)).root(async (r) => {
+						const creator = await r.get(BotCreator, {});
+						return creator.createBot({ name: "Shared Planner", role: "Family schedule" }, r);
+					}, ctx);
+					const wife = await invitedPerson(
+						server,
+						{ name: "Vợ", in: [wifeSpace, directBot.session], role: "editor" },
+						ctx,
+					);
+
+					// Own bot with a Widget and Document
+					const wifeBot = await (await server.client(wife, ctx)).root(async (r) => {
+						const creator = await r.get(BotCreator, {});
+						return creator.createBot({ name: "Bếp Nhà Vợ", targetWorkspace: wifeSpace }, r);
+					}, ctx);
+					await server.host.root(async (r) => {
+						const things = await r.get(Things, {});
+						await makeThing(
+							things,
+							WidgetKind,
+							{
+								workspace: wifeBot.session,
+								name: "Đi chợ cuối tuần",
+								input: { html: "<!doctype html><h1>Groceries</h1>" },
+								by: { kind: "person", person: wife.person },
+							},
+							r,
+						);
+						await makeThing(
+							things,
+							DocumentKind,
+							{
+								workspace: wifeBot.session,
+								name: "Thực đơn tuần",
+								input: { markdown: "# Weekly Menu" },
+								by: { kind: "person", person: wife.person },
+							},
+							r,
+						);
+						// Directly-shared bot widget (must be collected by DirectSessionRootCollector!)
+						await makeThing(
+							things,
+							WidgetKind,
+							{
+								workspace: directBot.session,
+								name: "Shared Checklist",
+								input: { html: "<!doctype html><h1>Checklist</h1>" },
+								by: { kind: "person", person: owner.person },
+							},
+							r,
+						);
+						// Plain non-bot Coding session widget in Wife's space (must NEVER leak into Library!)
+						const codingWs = await makeWorkspace(
+							things,
+							SessionWorkspace,
+							{
+								workspace: wifeSpace,
+								name: "Wife Coding Session",
+								input: {},
+								by: { kind: "person", person: wife.person },
+							},
+							r,
+						);
+						await makeThing(
+							things,
+							WidgetKind,
+							{
+								workspace: codingWs.workspace,
+								name: "Coding Internal Widget",
+								input: { html: "<!doctype html><h1>Dev</h1>" },
+								by: { kind: "person", person: wife.person },
+							},
+							r,
+						);
+					}, ctx);
+					return wife;
+				},
+			},
+			context,
+		);
+
+		await page.open(BOTS_HOME);
+		await page.browser.wait(`(document.body.textContent ?? "").includes("Bếp Nhà Vợ")`);
+		// Home stays ultra-clean (NO artifacts strip on Home)
+		const homeHasLibrary = await page.browser.evaluate<boolean>(
+			`document.querySelector("[data-bots-library]") !== null`,
+		);
+		assert.equal(homeHasLibrary, false, "Home must stay contacts-only without an artifacts strip");
+
+		// Open Reports -> Boards & Docs Library shows bot widgets/docs + DirectSessionRootCollector widget, excludes Coding widget
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+				(b.textContent ?? "").trim().startsWith("Reports"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-library]") !== null`);
+		await page.browser.wait(
+			`(document.querySelector("[data-bots-library]")?.textContent ?? "").includes("Shared Checklist")`,
+		);
+
+		const libraryText = await page.browser.evaluate<string>(
+			`document.querySelector("[data-bots-library]")?.textContent ?? ""`,
+		);
+		assert.ok(libraryText.includes("Đi chợ cuối tuần"));
+		assert.ok(libraryText.includes("Thực đơn tuần"));
+		assert.ok(libraryText.includes("Shared Checklist"));
+		assert.equal(libraryText.includes("Coding Internal Widget"), false, "Coding session artifacts must never leak into Consumer Library");
+
+		// Click "Shared Checklist" -> opens HostedView with sticky Back bar naming "Shared Planner"
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("[data-bots-library] button")).find((b) =>
+				(b.textContent ?? "").includes("Shared Checklist"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-thing-header]") !== null`);
+		const backText = await page.browser.evaluate<string>(
+			`document.querySelector("[data-bots-thing-header]")?.textContent ?? ""`,
+		);
+		assert.ok(backText.includes("Shared Planner"), `Sticky header must name parent bot, got: ${backText}`);
+		assert.ok(backText.includes("Shared Checklist"), `Sticky header must show artifact title, got: ${backText}`);
+
+		// Click Back -> returns directly to Shared Planner session
+		await page.browser.click("[data-bots-thing-back]");
+		await page.browser.wait(`document.querySelector("[data-bots-session-header]") !== null`);
+		const sessionHeader = await page.browser.evaluate<string>(
+			`document.querySelector("[data-bots-session-header]")?.textContent ?? ""`,
+		);
+		assert.ok(sessionHeader.includes("Shared Planner"));
+
+		// Open BotPanel -> Share & More -> Boards & docs lists "Shared Checklist"
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+				(b.textContent ?? "").trim() === "Bot info",
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-panel]") !== null`);
+		await page.browser.evaluate<void>(`(() => {
+			const tab = Array.from(document.querySelectorAll('[data-bots-panel] [role="tab"]')).find((b) =>
+				(b.textContent ?? "").includes("Share"),
+			);
+			tab?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-panel-artifacts]") !== null`);
+		const panelLibText = await page.browser.evaluate<string>(
+			`document.querySelector("[data-bots-panel-artifacts]")?.textContent ?? ""`,
+		);
+		assert.ok(panelLibText.includes("Shared Checklist"));
+	});
+
+	it("renders Reports Library, Search trigger, BotPanel artifacts, and HostedView Back bar cleanly on PHONE", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		page = await openPage({ plugins: [ROOT], as: machineOwner, viewport: PHONE }, context);
+		const created = await asOwner(page, async (ctx) => {
+			const creator = await ctx.get(BotCreator, {});
+			return creator.createBot({ name: "Phone Chef", role: "Meals" }, ctx);
+		});
+		await page.server.host.root(async (ctx) => {
+			const things = await ctx.get(Things, {});
+			const owner = await machineOwner(page!.server, ctx);
+			await makeThing(
+				things,
+				DocumentKind,
+				{
+					workspace: created.session,
+					name: "Mobile Meal Plan",
+					input: { markdown: "# Plan" },
+					by: { kind: "person", person: owner.person },
+				},
+				ctx,
+			);
+		}, context);
+
+		await page.open(BOTS_HOME);
+		await page.browser.wait(`document.querySelector("[data-bots-mobile-home]") !== null`);
+		await page.browser.wait(`document.querySelector("[data-bots-mobile-home] [data-bots-search-trigger]") !== null`);
+
+		// Navigate to Reports via bottom tab -> open Mobile Meal Plan -> verify sticky Back bar on PHONE
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("[data-bots-mobile-tabs] button")).find((b) =>
+				(b.textContent ?? "").includes("Reports"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-library]") !== null`);
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("[data-bots-library] button")).find((b) =>
+				(b.textContent ?? "").includes("Mobile Meal Plan"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-thing-header]") !== null`);
+		const headerText = await page.browser.evaluate<string>(
+			`document.querySelector("[data-bots-thing-header]")?.textContent ?? ""`,
+		);
+		assert.ok(headerText.includes("Phone Chef"));
+		assert.ok(headerText.includes("Mobile Meal Plan"));
+
+		await page.browser.click("[data-bots-thing-back]");
+		await page.browser.wait(`document.querySelector("[data-bots-session-active]") !== null`);
+	});
+
+	it("searches bots locally and message hits via SessionSearch while excluding Coding sessions in Consumer Mode", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		let botSession: SessionId | undefined;
+		page = await openPage(
+			{
+				plugins: [ROOT, TEST_MODEL_PROVIDER],
+				viewport: DESKTOP,
+				as: async (server, ctx) => {
+					const owner = await machineOwner(server, ctx);
+					const pi = await server.host.root(async (r) => (await r.get(Things, {})).pi({}, r), ctx);
+					const botProvider = await testModelProvider(
+						server,
+						{
+							workspace: pi,
+							by: owner,
+							script: ["Canh chua cá lóc rất ngon!"],
+						},
+						ctx,
+					);
+					const codingProvider = await testModelProvider(
+						server,
+						{
+							workspace: pi,
+							by: owner,
+							script: ["Canh chua coding secret"],
+						},
+						ctx,
+					);
+					const botModel = { provider: botProvider, model: ids.model("faux-1"), thinking: "off" } as const;
+					const codingModel = { provider: codingProvider, model: ids.model("faux-1"), thinking: "off" } as const;
+					await (await server.client(owner, ctx)).root(async (r) => {
+						const creator = await r.get(BotCreator, {});
+						const bot = await creator.createBot(
+							{ name: "Bếp Tìm Kiếm", role: "Gợi ý món ngon", model: botModel },
+							r,
+						);
+						botSession = bot.session;
+						await creator.createBot({ name: "Empty Helper", role: "Trợ lý trống" }, r);
+					}, ctx);
+
+					// Also create a plain Coding session with a matching phrase
+					const codingSession = await server.host.root(async (r) => {
+						const things = await r.get(Things, {});
+						const made = await makeWorkspace(
+							things,
+							SessionWorkspace,
+							{
+								workspace: pi,
+								name: "Secret Coding Session",
+								input: { model: codingModel },
+								by: { kind: "person", person: owner.person },
+							},
+							r,
+						);
+						return sessionOf(made.workspace);
+					}, ctx);
+
+					const sendAndWait = async (sess: SessionId, prompt: string, expectedReply: string) => {
+						const { AgentConversation } = await import("@earendil-works/pi-roam/v1/sessions");
+						const { uuidv7 } = await import("@earendil-works/pi-roam/v1");
+						await (await server.client(owner, ctx)).root(async (r) => {
+							const tl = await r.get(ThingsList, { workspace: sess, kind: AgentKind.name, from: "" });
+							const [row] = (await until(tl.list, (l) => l.rows.length > 0, within("agent", r))).rows;
+							const agent = await r.get(AgentKind.contract, { workspace: sess, thing: idOf(AgentKind, row!)! });
+							const main = (await until(agent.main, (k) => k !== null, within("main", r)))!;
+							const feed = await r.get(AgentConversation, { session: sess, conversation: main });
+							await withTicks(feed, "send")!.submit({ parts: [prompt], whenBusy: "steer", requestId: uuidv7() }, r);
+							await until(
+								withTicks(feed, "read")!.view,
+								(v) => JSON.stringify(v).includes(expectedReply),
+								within("reply", r),
+							);
+						}, ctx);
+					};
+					await sendAndWait(botSession!, "Hôm nay ăn gì?", "Canh chua cá lóc rất ngon!");
+					await sendAndWait(codingSession, "Coding test", "Canh chua coding secret");
+					// Wait for pi.search background indexer to commit both transcripts before opening UI.
+					await (await server.client(owner, ctx)).root(async (r) => {
+						const ss = await r.get(SessionSearch, {});
+						for (let attempt = 0; attempt < 40; attempt++) {
+							const hits = await ss.search({ query: "Canh chua", limit: 20 }, r);
+							const hitSessions = new Set(hits.map((h) => h.session));
+							if (hitSessions.has(botSession!) && hitSessions.has(codingSession)) return;
+							await new Promise((resolve) => setTimeout(resolve, 100));
+						}
+						throw new Error("Timed out waiting for SessionSearch to index both sessions");
+					}, ctx);
+					return owner;
+				},
+			},
+			context,
+		);
+
+		await page.open(BOTS_HOME);
+		await page.browser.evaluate<void>(`(() => {
+			localStorage.setItem("work.bots.devMode", "0");
+			window.dispatchEvent(new CustomEvent("work.bots.devMode.change"));
+		})()`);
+		await page.browser.wait(`document.querySelector('button[aria-label="New bot"]') !== null`);
+		await page.browser.wait(`document.querySelector("[data-bots-search-trigger]") !== null`);
+		await page.browser.click("[data-bots-search-trigger]");
+		await page.browser.wait(`document.querySelector("[data-bots-search-sheet]") !== null`);
+
+		// 1. Instant local match over bots (works even for empty bot by role)
+		await page.browser.type("[data-bots-search-input]", "Trợ lý trống");
+		await page.browser.wait(
+			`(document.querySelector("[data-bots-search-sheet]")?.textContent ?? "").includes("Empty Helper")`,
+		);
+
+		// 2. Debounced SessionSearch query -> shows bot hit and excludes Coding session in Consumer Mode
+		await page.browser.evaluate<void>(`(() => {
+			const input = document.querySelector("[data-bots-search-input]");
+			if (input instanceof HTMLInputElement) {
+				const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+				setter?.call(input, "");
+				input.dispatchEvent(new Event("input", { bubbles: true }));
+				input.focus();
+			}
+		})()`);
+		await page.browser.type("[data-bots-search-input]", "Canh chua");
+		await page.browser.wait(`document.querySelector("[data-bots-search-hit]") !== null`);
+		const searchText = await page.browser.evaluate<string>(
+			`document.querySelector("[data-bots-search-sheet]")?.textContent ?? ""`,
+		);
+		assert.ok(searchText.includes("Canh chua cá lóc"), `Expected bot snippet, got: ${searchText}`);
+		assert.equal(searchText.includes("Secret Coding Session"), false, "Consumer search must exclude Coding sessions");
+
+		// Click message hit -> closes search sheet and opens Bếp Tìm Kiếm
+		await page.browser.click(`[data-bots-search-hit="${botSession}"]`);
+		await page.browser.wait(`document.querySelector("[data-bots-search-sheet]") === null`);
+		await page.browser.wait(
+			`(document.querySelector("[data-bots-session-header]")?.textContent ?? "").includes("Bếp Tìm Kiếm")`,
+		);
+	});
+
+	it("renders localized remember toolCard in live transcript without raw tool name or rejected secret text", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		const rejectedSecret = "sk-proj1234567890abcdef123456";
+		page = await openPage(
+			{
+				plugins: [ROOT, TEST_MODEL_PROVIDER],
+				viewport: DESKTOP,
+				as: async (server, ctx) => {
+					const owner = await machineOwner(server, ctx);
+					const pi = await server.host.root(async (r) => (await r.get(Things, {})).pi({}, r), ctx);
+					const provider = await testModelProvider(
+						server,
+						{
+							workspace: pi,
+							by: owner,
+							script: [
+								callAnswer(REMEMBER_TOOL_NAME, { text: "Thích trà sữa ít đường" }),
+								callAnswer(REMEMBER_TOOL_NAME, { text: rejectedSecret }),
+								"All noted!",
+							],
+						},
+						ctx,
+					);
+					await (await server.client(owner, ctx)).root(async (r) => {
+						const creator = await r.get(BotCreator, {});
+						await creator.createBot({
+							name: "Tool Card Bot",
+							model: { provider, model: ids.model("faux-1"), thinking: "off" },
+						}, r);
+					}, ctx);
+					return owner;
+				},
+			},
+			context,
+		);
+
+		await page.open(BOTS_HOME);
+		await page.browser.wait(`(document.body.textContent ?? "").includes("Tool Card Bot")`);
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("aside button")).find((b) =>
+				(b.textContent ?? "").includes("Tool Card Bot"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-welcome]") !== null`);
+		await page.browser.click("[data-bots-welcome] button");
+		await page.browser.wait(`(document.body.textContent ?? "").includes("All noted!")`);
+
+		// Run summary shows localized "Remembered 2 notes" and never raw tool name or secret
+		await page.browser.wait(`(document.body.textContent ?? "").includes("Remembered")`);
+		const transcriptBeforeExpand = await page.browser.evaluate<string>(`document.body.textContent ?? ""`);
+		assert.equal(transcriptBeforeExpand.includes(REMEMBER_TOOL_NAME), false);
+		assert.equal(transcriptBeforeExpand.includes(rejectedSecret), false);
+
+		// Expand steps view -> shows safe note + fixed safe blocked message, NEVER raw rejectedSecret or JSON input
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+				(b.textContent ?? "").includes("Remembered"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`(document.body.textContent ?? "").includes("Thích trà sữa ít đường")`);
+		const expandedText = await page.browser.evaluate<string>(`document.body.textContent ?? ""`);
+		assert.ok(expandedText.includes("Not saved (sensitive or invalid)"));
+		assert.equal(expandedText.includes(REMEMBER_TOOL_NAME), false);
+		assert.equal(expandedText.includes(rejectedSecret), false);
+	});
+
+	it("hides automations when badlogic.automation is absent, renders truthful BotCapabilities, and supports RememberRoutineButton", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		let botSession: SessionId | undefined;
+		page = await openPage(
+			{
+				plugins: [ROOT, TEST_MODEL_PROVIDER],
+				viewport: DESKTOP,
+				as: async (server, ctx) => {
+					const owner = await machineOwner(server, ctx);
+					const pi = await server.host.root(async (r) => (await r.get(Things, {})).pi({}, r), ctx);
+					const provider = await testModelProvider(
+						server,
+						{
+							workspace: pi,
+							by: owner,
+							script: ["Noted your routine!"],
+						},
+						ctx,
+					);
+					await (await server.client(owner, ctx)).root(async (r) => {
+						const creator = await r.get(BotCreator, {});
+						const created = await creator.createBot(
+							{
+								name: "Capability Bot",
+								role: "Household",
+								model: { provider, model: ids.model("faux-1"), thinking: "off" },
+							},
+							r,
+						);
+						botSession = created.session;
+					}, ctx);
+					return owner;
+				},
+			},
+			context,
+		);
+
+		await page.open(BOTS_HOME);
+		await page.browser.wait(`(document.body.textContent ?? "").includes("Capability Bot")`);
+
+		// Even in developerMode, Automations nav in Sidebar MUST be hidden when badlogic.automation is not installed
+		const sidebarHasAuto = await page.browser.evaluate<boolean>(
+			`(document.querySelector("aside")?.textContent ?? "").includes("Automations")`,
+		);
+		assert.equal(sidebarHasAuto, false, "Automations nav must stay hidden when badlogic.automation is absent");
+
+		// Open Capability Bot -> Bot info -> Share & More
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("aside button")).find((b) =>
+				(b.textContent ?? "").includes("Capability Bot"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-session-header]") !== null`);
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+				(b.textContent ?? "").trim() === "Bot info",
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-panel]") !== null`);
+		await page.browser.evaluate<void>(`(() => {
+			const tab = Array.from(document.querySelectorAll('[data-bots-panel] [role="tab"]')).find((b) =>
+				(b.textContent ?? "").includes("Share"),
+			);
+			tab?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-capabilities]") !== null`);
+		await page.browser.wait(
+			`(document.querySelector("[data-bots-cap-privacy]")?.textContent ?? "").includes("Private")`,
+		);
+
+		// Trap 1 fixed: [data-bots-add-routine] must NOT render without badlogic.automation
+		const hasAddRoutine = await page.browser.evaluate<boolean>(
+			`document.querySelector("[data-bots-add-routine]") !== null`,
+		);
+		assert.equal(hasAddRoutine, false, "[data-bots-add-routine] must not render without badlogic.automation");
+
+		const caps = await page.browser.evaluate<{ env: string; privacy: string; artifacts: string }>(`({
+			env: document.querySelector("[data-bots-cap-env]")?.textContent ?? "",
+			privacy: document.querySelector("[data-bots-cap-privacy]")?.textContent ?? "",
+			artifacts: document.querySelector("[data-bots-cap-artifacts]")?.textContent ?? "",
+		})`);
+		assert.equal(caps.env, "This device");
+		assert.equal(caps.privacy, "Private · uses your profile");
+		assert.equal(caps.artifacts, "None yet");
+
+		// Add a Document -> artifact count updates live
+		await page.server.host.root(async (ctx) => {
+			const things = await ctx.get(Things, {});
+			const owner = await machineOwner(page!.server, ctx);
+			await makeThing(
+				things,
+				DocumentKind,
+				{
+					workspace: botSession!,
+					name: "Family Grocery Note",
+					input: { markdown: "# Groceries" },
+					by: { kind: "person", person: owner.person },
+				},
+				ctx,
+			);
+		}, context);
+		await page.browser.wait(
+			`(document.querySelector("[data-bots-cap-artifacts]")?.textContent ?? "") === "1 saved"`,
+		);
+
+		// Switch to Consumer Mode and open Memory tab -> RememberRoutineButton appears and sends non-dev prompt
+		await page.browser.evaluate<void>(`(() => {
+			localStorage.setItem("work.bots.devMode", "0");
+			window.dispatchEvent(new CustomEvent("work.bots.devMode.change"));
+		})()`);
+		await page.browser.evaluate<void>(`(() => {
+			const tab = Array.from(document.querySelectorAll('[data-bots-panel] [role="tab"]')).find((b) =>
+				(b.textContent ?? "").includes("Memory"),
+			);
+			tab?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-remember-routine]") !== null`);
+		await page.browser.wait(
+			`document.querySelector("[data-bots-remember-routine]")?.hasAttribute("disabled") === false`,
+		);
+		await page.browser.click("[data-bots-remember-routine]");
+		await page.browser.wait(`(document.body.textContent ?? "").includes("Noted your routine!")`);
+		await page.browser.wait(
+			`(document.querySelector("[data-bots-memory-tab]")?.textContent ?? "").includes("Asked bot to remember this preference.")`,
+		);
+		const transcriptText = await page.browser.evaluate<string>(`document.body.textContent ?? ""`);
+		assert.equal(transcriptText.includes(".pi/skills"), false);
+		assert.equal(transcriptText.includes("SKILL.md"), false);
+	});
+
+	it("creates, views in-context, and auto-closes schedules when stub badlogic.automation.schedule plugin is installed", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		const stubDir = createStubAutomationPlugin();
+		let botSession: SessionId | undefined;
+		page = await openPage(
+			{
+				plugins: [ROOT, stubDir],
+				viewport: DESKTOP,
+				ownServer: "stub badlogic.automation plugin",
+				as: async (server, ctx) => {
+					const owner = await machineOwner(server, ctx);
+					await (await server.client(owner, ctx)).root(async (r) => {
+						const creator = await r.get(BotCreator, {});
+						const created = await creator.createBot({ name: "Routine Bot", role: "Daily helper" }, r);
+						botSession = created.session;
+					}, ctx);
+					return owner;
+				},
+			},
+			context,
+		);
+
+		await page.open(BOTS_HOME);
+		await page.browser.evaluate<void>(`(() => {
+			localStorage.setItem("work.bots.devMode", "0");
+			window.dispatchEvent(new CustomEvent("work.bots.devMode.change"));
+		})()`);
+		await page.browser.wait(`(document.body.textContent ?? "").includes("Routine Bot")`);
+		await page.browser.wait(`(document.querySelector("aside")?.textContent ?? "").includes("Automations")`);
+
+		// Open Routine Bot -> Bot info -> Share & More -> [data-bots-add-routine] is visible
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("aside button")).find((b) =>
+				(b.textContent ?? "").includes("Routine Bot"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-session-header]") !== null`);
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+				(b.textContent ?? "").trim() === "Bot info",
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-panel]") !== null`);
+		await page.browser.evaluate<void>(`(() => {
+			const tab = Array.from(document.querySelectorAll('[data-bots-panel] [role="tab"]')).find((b) =>
+				(b.textContent ?? "").includes("Share"),
+			);
+			tab?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-add-routine]") !== null`);
+
+		// Click + Tạo lịch nhắc -> pick dinner-ideas preset -> submit
+		await page.browser.click("[data-bots-add-routine]");
+		await page.browser.wait(`document.querySelector("[data-bots-routine-sheet]") !== null`);
+		await page.browser.click('[data-bots-routine-preset="dinner-ideas"]');
+		await page.browser.click("[data-bots-routine-submit]");
+		await page.browser.wait(`document.querySelector("[data-bots-routine-sheet]") === null`);
+
+		// Verify created schedule Thing on server has exact { task, every, first }
+		const verified = await asOwner(page, async (ctx) => {
+			const list = await ctx.get(ThingsList, {
+				workspace: botSession!,
+				kind: AUTOMATION_KIND,
+				from: "",
+			});
+			const rows = (await until(list.list, (l) => l.rows.length > 0, within("schedule row", ctx))).rows;
+			const row = rows[0]!;
+			const schedId = idOf(StubScheduleKind, row)!;
+			const sched = await ctx.get(StubScheduleKind.contract, { workspace: botSession!, thing: schedId });
+			const read = withTicks(sched, "read")!;
+			const task = await until(read.task, (v) => v.length > 0, within("sched task", ctx));
+			const timing = await until(read.timing, () => true, within("sched timing", ctx));
+			return { thing: row.thing, task, timing };
+		});
+		assert.ok(verified.task.includes("dinner"), `expected preset dinner task, got: ${verified.task}`);
+		assert.equal(verified.timing.every, DAILY_MINUTES);
+		assert.equal(typeof verified.timing.first, "number");
+		assert.ok((verified.timing.first ?? 0) > Date.now() - 60_000);
+
+		// Click created schedule row -> [data-bots-routine-detail] opens in-context without raw <SettingsUp> escape links
+		await page.browser.wait(`document.querySelector("[data-bots-automation-row]") !== null`);
+		await page.browser.click("[data-bots-automation-row]");
+		await page.browser.wait(`document.querySelector("[data-bots-routine-detail]") !== null`);
+		await page.browser.wait(
+			`(document.querySelector("[data-bots-routine-detail]")?.textContent ?? "").includes("every:1440")`,
+		);
+
+		// Delete via in-sheet UI button -> removes schedule, closes sheet, and stays on BotSessionView (NOT ~settings!)
+		await page.browser.click("[data-bots-routine-delete]");
+		await page.browser.click("[data-bots-routine-delete-confirm]");
+		await page.browser.wait(`document.querySelector("[data-bots-routine-detail]") === null`);
+		await page.browser.wait(`document.querySelector("[data-bots-automation-row]") === null`);
+		const afterUiDelete = await page.browser.evaluate<{ readonly path: string; readonly hasHeader: boolean }>(
+			`({ path: window.location.pathname, hasHeader: document.querySelector("[data-bots-session-header]") !== null })`,
+		);
+		assert.equal(afterUiDelete.hasHeader, true, "UI delete must keep user on BotSessionView");
+		assert.equal(afterUiDelete.path.includes("~settings"), false, "UI delete must NOT hijack to ~settings");
+
+		// Also verify external server deletion auto-closes an open detail sheet cleanly
+		await page.browser.click("[data-bots-add-routine]");
+		await page.browser.wait(`document.querySelector("[data-bots-routine-sheet]") !== null`);
+		await page.browser.click('[data-bots-routine-preset="morning-brief"]');
+		await page.browser.click("[data-bots-routine-submit]");
+		await page.browser.wait(`document.querySelector("[data-bots-routine-sheet]") === null`);
+		await page.browser.wait(`document.querySelector("[data-bots-automation-row]") !== null`);
+		const secondThingId = await page.browser.evaluate<string>(
+			`document.querySelector("[data-bots-automation-row]")?.getAttribute("data-bots-automation-row") ?? ""`,
+		);
+		await page.browser.click("[data-bots-automation-row]");
+		await page.browser.wait(`document.querySelector("[data-bots-routine-detail]") !== null`);
+		await asOwner(page, async (ctx) => {
+			const ws = await ctx.get(Workspace, { workspace: botSession! });
+			await withTicks(ws, "move")!.removeThing({ thing: secondThingId as never }, ctx);
+		});
+		await page.browser.wait(`document.querySelector("[data-bots-routine-detail]") === null`);
+	});
+
+	it("applies consumer chatTextSize (14/15/16/18px) across Settings, transcript, and composer and toggles sidebar unread-only filter on PHONE", async () => {
+		assert.equal(BROWSER_SKIP, false, `Chromium browser tests must run: ${BROWSER_SKIP}`);
+		page = await openPage(
+			{
+				plugins: [ROOT, TEST_MODEL_PROVIDER],
+				viewport: PHONE,
+				ownServer: "chatTextSize + unreadOnly PHONE",
+				as: async (server, ctx) => {
+					const owner = await machineOwner(server, ctx);
+					const pi = await server.host.root(async (r) => (await r.get(Things, {})).pi({}, r), ctx);
+					const provider = await testModelProvider(
+						server,
+						{
+							workspace: pi,
+							by: owner,
+							script: ["Here is a crisp reply with 18px text!"],
+						},
+						ctx,
+					);
+					const space = await server.host.root(async (r) => {
+						const things = await r.get(Things, {});
+						return (
+							await makeWorkspace(
+								things,
+								Project,
+								{
+									workspace: pi,
+									name: "Gia Đình",
+									input: { folder: "/tmp", private: true },
+									by: { kind: "person", person: owner.person },
+								},
+								r,
+							)
+						).workspace;
+					}, ctx);
+					const wife = await invitedPerson(server, { name: "Vợ", in: [space], role: "admin" }, ctx);
+					await (await server.client(wife, ctx)).root(async (r) => {
+						const creator = await r.get(BotCreator, {});
+						await creator.createBot(
+							{
+								name: "Bếp Radius",
+								role: "Trợ lý nấu ăn",
+								targetWorkspace: space,
+								isolateBrain: true,
+								model: { provider, model: ids.model("faux-1"), thinking: "off" },
+							},
+							r,
+						);
+					}, ctx);
+					return wife;
+				},
+			},
+			context,
+		);
+
+		await page.open(BOTS_HOME);
+		await page.browser.wait(`document.querySelector('[data-chat-text-size="16"]') !== null`);
+		await page.browser.wait(`(document.body.textContent ?? "").includes("Bếp Radius")`);
+
+		// Open mobile drawer -> test unread-only filter empty state + 1-click "Show all" reset + zero overflow
+		await page.browser.click('button[aria-label="Open sidebar"]');
+		await page.browser.wait(
+			`Math.abs(document.querySelector("[data-bots-drawer]")?.getBoundingClientRect().left ?? 999) < 1`,
+		);
+		await page.browser.wait(`document.querySelector("[data-bots-unread-toggle]") !== null`);
+		const drawerOverflow = await page.browser.evaluate<boolean>(`(() => {
+			const aside = document.querySelector("[data-bots-drawer] aside");
+			return aside ? aside.scrollWidth > aside.clientWidth + 1 : true;
+		})()`);
+		assert.equal(drawerOverflow, false, "mobile drawer must not overflow horizontally on 390px iPhone");
+
+		await page.browser.click("[data-bots-unread-toggle]");
+		await page.browser.wait(`document.querySelector("[data-bots-unread-empty]") !== null`);
+		await page.browser.click("[data-bots-unread-reset]");
+		await page.browser.wait(`document.querySelector("[data-bots-unread-empty]") === null`);
+		await page.browser.wait(`(document.querySelector("[data-bots-drawer]")?.textContent ?? "").includes("Bếp Radius")`);
+
+		// Close drawer, open Account -> My profile -> Consumer user sees chatTextSize segmented control (NOT hidden behind devMode)
+		await page.browser.evaluate<void>(`history.back()`);
+		await page.browser.wait(`document.querySelector("[data-bots-drawer]") === null`);
+		await page.browser.click("[data-account]");
+		await page.browser.wait(
+			`(() => { const r = document.querySelector('[data-me-section="bots-profile"]')?.getBoundingClientRect(); return r !== undefined && r.width > 0 && Math.abs(r.left) < 40; })()`,
+		);
+		await page.browser.click('[data-me-section="bots-profile"]');
+		await page.browser.wait(
+			`(() => { const p = document.querySelector('[data-me-shown="bots-profile"]'); const o = document.querySelector('[data-bots-chat-text-size-option="18"]'); if (!p || !o) return false; const r = o.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.left < 240 && p.getAnimations({ subtree: true }).every((a) => a.playState !== "running"); })()`,
+		);
+		const optionCount = await page.browser.evaluate<number>(
+			`document.querySelectorAll("[data-bots-chat-text-size-option]").length`,
+		);
+		assert.equal(optionCount, 4);
+
+		await page.browser.click('[data-bots-chat-text-size-option="18"]');
+		await page.browser.wait(`document.querySelector('[data-chat-text-size="18"]') !== null`);
+		const storedSize = await page.browser.evaluate<string | null>(
+			`localStorage.getItem("work.bots.chatTextSize")`,
+		);
+		assert.equal(storedSize, "18");
+
+		// Close Account modal & open Bếp Radius chat -> verify composer and transcript message scale to 18px
+		await page.browser.evaluate<void>(`history.back()`);
+		await page.browser.wait(`document.querySelector("[data-bots-chat-text-size-setting]") === null`);
+		await page.browser.click('button[aria-label="Open sidebar"]');
+		await page.browser.wait(
+			`Math.abs(document.querySelector("[data-bots-drawer]")?.getBoundingClientRect().left ?? 999) < 1`,
+		);
+		await page.browser.evaluate<void>(`(() => {
+			const btn = Array.from(document.querySelectorAll("[data-bots-drawer] button")).find((b) =>
+				(b.textContent ?? "").includes("Bếp Radius"),
+			);
+			btn?.click();
+		})()`);
+		await page.browser.wait(`document.querySelector("[data-bots-session-active]") !== null`);
+		await page.browser.wait(`document.querySelector('[data-composer-field] [role="textbox"]') !== null`);
+
+		// Send a prompt via composer and wait for assistant reply
+		await page.browser.click('[data-composer-field] [role="textbox"]');
+		await page.browser.type('[data-composer-field] [role="textbox"]', "Gợi ý bữa tối nhé");
+		await page.browser.click("[data-composer-send]");
+		await page.browser.wait(`document.querySelector('[data-transcript-user] p') !== null`);
+		await page.browser.wait(`(document.body.textContent ?? "").includes("Here is a crisp reply with 18px text!")`);
+
+		const fontSizes = await page.browser.evaluate<{
+			composer: string;
+			userBubbleText: string;
+			answerProse: string;
+			sidebarTitle: string;
+		}>(`(() => {
+			const textbox = document.querySelector('[data-composer-field] [role="textbox"]');
+			const userMsg = document.querySelector('[data-transcript-user] p');
+			const answer = document.querySelector('[data-transcript-markdown] [data-text-context="prose"], [data-transcript-markdown]');
+			const title = document.querySelector("[data-bots-session-active] h1, header span");
+			return {
+				composer: textbox ? getComputedStyle(textbox).fontSize : "",
+				userBubbleText: userMsg ? getComputedStyle(userMsg).fontSize : "",
+				answerProse: answer ? getComputedStyle(answer).fontSize : "",
+				sidebarTitle: title ? getComputedStyle(title).fontSize : "",
+			};
+		})()`);
+		assert.equal(fontSizes.composer, "18px", `composer textbox should scale to 18px, got ${fontSizes.composer}`);
+		assert.equal(fontSizes.userBubbleText, "18px", `user message should scale to 18px, got ${fontSizes.userBubbleText}`);
+		assert.equal(fontSizes.answerProse, "18px", `assistant answer should scale to 18px, got ${fontSizes.answerProse}`);
+		assert.notEqual(fontSizes.sidebarTitle, "18px", "app header/chrome must not scale to 18px");
+
+		// Switch to 14px on PHONE -> transcript scales to 14px while coarse-pointer composer stays floored at 16px (zero iOS Safari auto-zoom)
+		await page.browser.click("[data-account]");
+		await page.browser.wait(
+			`(() => { const r = document.querySelector('[data-me-section="bots-profile"]')?.getBoundingClientRect(); return r !== undefined && r.width > 0 && Math.abs(r.left) < 40; })()`,
+		);
+		await page.browser.click('[data-me-section="bots-profile"]');
+		await page.browser.wait(
+			`(() => { const p = document.querySelector('[data-me-shown="bots-profile"]'); const o = document.querySelector('[data-bots-chat-text-size-option="14"]'); if (!p || !o) return false; const r = o.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.left < 60 && p.getAnimations({ subtree: true }).every((a) => a.playState !== "running"); })()`,
+		);
+		await page.browser.click('[data-bots-chat-text-size-option="14"]');
+		await page.browser.wait(`document.querySelector('[data-chat-text-size="14"]') !== null`);
+		await page.browser.evaluate<void>(`history.back()`);
+		await page.browser.wait(`document.querySelector("[data-bots-chat-text-size-setting]") === null`);
+
+		const fontSizes14 = await page.browser.evaluate<{
+			composer: string;
+			userBubbleText: string;
+			answerProse: string;
+		}>(`(() => {
+			const textbox = document.querySelector('[data-composer-field] [role="textbox"]');
+			const userMsg = document.querySelector('[data-transcript-user] p');
+			const answer = document.querySelector('[data-transcript-markdown] [data-text-context="prose"], [data-transcript-markdown]');
+			return {
+				composer: textbox ? getComputedStyle(textbox).fontSize : "",
+				userBubbleText: userMsg ? getComputedStyle(userMsg).fontSize : "",
+				answerProse: answer ? getComputedStyle(answer).fontSize : "",
+			};
+		})()`);
+		assert.equal(fontSizes14.userBubbleText, "14px", `user message should scale to 14px, got ${fontSizes14.userBubbleText}`);
+		assert.equal(fontSizes14.answerProse, "14px", `assistant answer should scale to 14px, got ${fontSizes14.answerProse}`);
+		assert.equal(fontSizes14.composer, "16px", `coarse-pointer composer must stay floored at 16px, got ${fontSizes14.composer}`);
 	});
 });

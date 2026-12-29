@@ -1,24 +1,31 @@
 import { Button, Input, Text, TextArea } from "@earendil-works/elanor-react";
 import {
 	idOf,
+	mayMake,
 	type SelectionRow,
 	type SessionId,
 	type ThingId,
+	type ThingListRow,
 	uuidv7,
 } from "@earendil-works/pi-roam/v1";
 import { CodingApp } from "@earendil-works/pi-roam/v1/coding";
 import type { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
+import { WidgetKind } from "@earendil-works/pi-roam/v1/html-widgets";
+import { DocumentKind } from "@earendil-works/pi-roam/v1/markdown-documents";
 import { InstructionsKind } from "@earendil-works/pi-roam/v1/prompt";
 import { AgentConversation, AgentKind } from "@earendil-works/pi-roam/v1/sessions";
 import {
+	AddIcon,
 	ArchiveIcon,
 	AutoAwesomeIcon,
 	CalendarMonthIcon,
 	CloseIcon,
 	CodeIcon,
 	DeleteIcon,
+	DescriptionIcon,
 	ErrorLine,
 	GroupIcon,
+	LayersIcon,
 	ManageDialog,
 	SettingsIcon,
 	SheetFrame,
@@ -27,15 +34,18 @@ import {
 	useHeld,
 	useLinks,
 	useMessages,
+	useNames,
 	useThing,
 	useThings,
 	useWorkspace,
+	type WholeHold,
 } from "@earendil-works/pi-roam/v1/web";
 import { ModelPicker, useSessionModels } from "@earendil-works/pi-roam/v1/web/providers";
 import type { ExpressionId, ShapeId } from "@meowsora/bloub-core";
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { formatBotStatusSubtitle } from "../bot-status.ts";
 import {
+	AUTOMATION_KIND,
 	BotCreator,
 	BotMemory,
 	BotMemoryNotes,
@@ -46,9 +56,11 @@ import {
 } from "../contract.ts";
 import { messages } from "../messages.ts";
 import { AvatarPicker } from "./avatar-picker.tsx";
+import { BotCapabilities } from "./bot-capabilities.tsx";
 import { BotMascot } from "./bot-mascot.tsx";
 import type { BotItem } from "./bots-data.ts";
 import styles from "./bots.module.css";
+import { AutomationDetailSheet, RoutineFormSheet } from "./routine-sheet.tsx";
 import { SESSION_VOICE_SETTINGS_TOKEN } from "./voice-bridge.ts";
 
 const PROFILE_READ = ["shape", "color", "expression", "role", "pinned"] as const;
@@ -56,7 +68,7 @@ const INST_READ = ["text"] as const;
 const AGENT_READ = ["main", "model", "settings"] as const;
 const AGENT_MAIN_READ = ["main"] as const;
 const MEMORY_NOTES_READ = ["notes", "usePersonalProfile", "canEdit"] as const;
-const NO_READ = [] as const;
+const SESSION_WS_READ = ["makes"] as const;
 const MAX_BOT_NAME_CHARS = 80;
 
 type PanelTab = "identity" | "memory" | "manage";
@@ -64,9 +76,13 @@ type PanelTab = "identity" | "memory" | "manage";
 const SKILL_PROMPT =
 	"Distill the multi-step workflow we just completed into a concise, reusable skill at `.pi/skills/<short-slug>/SKILL.md` with clear frontmatter (`name`, `description`) and numbered steps. Show me the draft or ask approval before writing.";
 
+const REMEMBER_ROUTINE_PROMPT =
+	"Please distill my preferred way of doing the task we just finished into one short sentence under 200 characters, and save it using the remember tool so you follow it next time.";
+
 export type BotPanelProps = {
 	readonly bot: BotItem;
 	readonly automations: readonly SelectionRow<ThingId>[];
+	readonly automationsAvailable: boolean;
 	readonly narrow: boolean;
 	readonly developerMode: boolean;
 	readonly onClose: () => void;
@@ -563,6 +579,8 @@ function ConsumerMemoryTab({
 				</ul>
 			)}
 
+			{!developerMode && canEdit && <RememberRoutineButton session={session} />}
+
 			<div className={styles.devModeCard}>
 				<label className={styles.checkboxRow}>
 					<input
@@ -599,8 +617,21 @@ function ConsumerMemoryTab({
 	);
 }
 
-function SaveSkillButton({ session }: { readonly session: SessionId }) {
-	const { t } = useMessages(messages);
+function SessionPromptButton({
+	session,
+	prompt,
+	label,
+	sentHint,
+	iconStart,
+	testAttr,
+}: {
+	readonly session: SessionId;
+	readonly prompt: string;
+	readonly label: string;
+	readonly sentHint: string;
+	readonly iconStart?: ReactNode;
+	readonly testAttr?: string;
+}) {
 	const agents = useThings(session, { kind: AgentKind });
 	const agentRow = agents.kind === "ready" ? agents.rows.findLast((row) => row.from === null) : undefined;
 	const agentId = agentRow === undefined ? undefined : idOf(AgentKind, agentRow);
@@ -614,7 +645,7 @@ function SaveSkillButton({ session }: { readonly session: SessionId }) {
 	const trigger = async () => {
 		if (send === undefined) return;
 		const res = await action.run((ctx) =>
-			send.submit({ parts: [SKILL_PROMPT], whenBusy: "followUp", requestId: uuidv7() }, ctx),
+			send.submit({ parts: [prompt], whenBusy: "followUp", requestId: uuidv7() }, ctx),
 		);
 		if (res.kind === "done") setSent(true);
 	};
@@ -622,17 +653,287 @@ function SaveSkillButton({ session }: { readonly session: SessionId }) {
 	return (
 		<div className={styles.panelActionBlock}>
 			<Button
+				{...(testAttr === undefined ? {} : { [testAttr]: "" })}
 				density="compact"
 				disabled={action.pending || send === undefined}
 				hierarchy="secondary"
-				iconStart={<AutoAwesomeIcon />}
+				iconStart={iconStart}
 				onClick={() => void trigger()}
 				pending={action.pending}
 			>
-				{t("saveWorkflowAsSkill")}
+				{label}
 			</Button>
-			{sent && <Text className={styles.panelHint}>{t("skillPromptSent")}</Text>}
+			{sent && <Text className={styles.panelHint}>{sentHint}</Text>}
 			{action.error !== undefined && <ErrorLine text={action.error} />}
+		</div>
+	);
+}
+
+function RememberRoutineButton({ session }: { readonly session: SessionId }) {
+	const { t } = useMessages(messages);
+	return (
+		<SessionPromptButton
+			iconStart={<AutoAwesomeIcon />}
+			label={t("rememberRoutine")}
+			prompt={REMEMBER_ROUTINE_PROMPT}
+			sentHint={t("rememberRoutineSent")}
+			session={session}
+			testAttr="data-bots-remember-routine"
+		/>
+	);
+}
+
+function SaveSkillButton({ session }: { readonly session: SessionId }) {
+	const { t } = useMessages(messages);
+	return (
+		<SessionPromptButton
+			iconStart={<AutoAwesomeIcon />}
+			label={t("saveWorkflowAsSkill")}
+			prompt={SKILL_PROMPT}
+			sentHint={t("skillPromptSent")}
+			session={session}
+		/>
+	);
+}
+
+function PanelArtifactsSection({
+	session,
+	narrow,
+	thingsHold,
+	onCloseDesktop,
+}: {
+	readonly session: SessionId;
+	readonly narrow: boolean;
+	readonly thingsHold: WholeHold<ThingListRow>;
+	readonly onCloseDesktop: () => void;
+}) {
+	const { t } = useMessages(messages);
+	const links = useLinks();
+	const names = useNames();
+
+	const items = useMemo(() => {
+		if (thingsHold.kind !== "ready") return [];
+		return thingsHold.rows.filter(
+			(row) => row.from === null && (row.kind === WidgetKind.name || row.kind === DocumentKind.name),
+		);
+	}, [thingsHold]);
+
+	if (items.length === 0) return null;
+
+	return (
+		<div className={styles.field} data-bots-panel-artifacts="">
+			<span className={styles.fieldLabel}>{t("boardsAndDocs")}</span>
+			<div className={styles.workList}>
+				{items.map((row) => {
+					const isWidget = row.kind === WidgetKind.name;
+					const label = row.name || names.thing(row.kind, row.name);
+					return (
+						<button
+							className={styles.miniRow}
+							key={row.thing}
+							onClick={() => {
+								// On mobile narrow sheets (`useSheet`), never call `sheet.close()` (`history.back()`)
+								// before `links.open(...)` — navigation takes over the sheet entry without a popstate race.
+								if (!narrow) onCloseDesktop();
+								links.open({ kind: "thing", workspace: session, thing: row.thing });
+							}}
+							type="button"
+						>
+							{isWidget ? <LayersIcon /> : <DescriptionIcon />}
+							<span className={styles.miniRowName}>{label}</span>
+						</button>
+					);
+				})}
+			</div>
+		</div>
+	);
+}
+
+function ManageTabContent({
+	bot,
+	automations,
+	canMakeAutomation,
+	canShare,
+	narrow,
+	developerMode,
+	privacyRefreshTick,
+	busyAction,
+	confirmingDelete,
+	actionError,
+	onClose,
+	onOpenShare,
+	onOpenSettings,
+	onTogglePin,
+	onDuplicate,
+	onArchive,
+	onDelete,
+	onStartDelete,
+	onCancelDelete,
+}: {
+	readonly bot: BotItem;
+	readonly automations: readonly SelectionRow<ThingId>[];
+	readonly canMakeAutomation: boolean;
+	readonly canShare: boolean;
+	readonly narrow: boolean;
+	readonly developerMode: boolean;
+	readonly privacyRefreshTick: number;
+	readonly busyAction: boolean;
+	readonly confirmingDelete: boolean;
+	readonly actionError: string | undefined;
+	readonly onClose: () => void;
+	readonly onOpenShare: () => void;
+	readonly onOpenSettings: () => void;
+	readonly onTogglePin: () => void;
+	readonly onDuplicate: () => void;
+	readonly onArchive: () => void;
+	readonly onDelete: () => void;
+	readonly onStartDelete: () => void;
+	readonly onCancelDelete: () => void;
+}) {
+	const { t } = useMessages(messages);
+	const links = useLinks();
+	const thingsHold = useThings(bot.session);
+	const [createRoutineOpen, setCreateRoutineOpen] = useState(false);
+	const [selectedAutomationId, setSelectedAutomationId] = useState<ThingId | undefined>(undefined);
+
+	const selectedAutomation =
+		selectedAutomationId === undefined ? undefined : automations.find((row) => row.row === selectedAutomationId);
+
+	useEffect(() => {
+		if (selectedAutomationId !== undefined && selectedAutomation === undefined) {
+			setSelectedAutomationId(undefined);
+		}
+	}, [selectedAutomationId, selectedAutomation]);
+
+	return (
+		<div className={styles.panelSection}>
+			{canShare && (
+				<div className={styles.shareCard}>
+					<Text className={styles.panelHint}>{t("shareBotHint")}</Text>
+					<Button density="compact" hierarchy="primary" iconStart={<GroupIcon />} onClick={onOpenShare}>
+						{t("shareBot")}
+					</Button>
+				</div>
+			)}
+
+			<BotCapabilities refreshTick={privacyRefreshTick} session={bot.session} thingsHold={thingsHold} />
+
+			{(automations.length > 0 || canMakeAutomation) && (
+				<div className={styles.field} data-bots-panel-automations="">
+					<div className={styles.panelSectionHead}>
+						<span className={styles.fieldLabel}>{t("automationsForBot")}</span>
+						{canMakeAutomation && (
+							<Button
+								data-bots-add-routine=""
+								density="compact"
+								hierarchy="secondary"
+								iconStart={<AddIcon />}
+								onClick={() => setCreateRoutineOpen(true)}
+							>
+								{t("addRoutineButton")}
+							</Button>
+						)}
+					</div>
+					{automations.length === 0 ? (
+						<Text className={styles.panelHint}>{t("routineEmptyHint")}</Text>
+					) : (
+						<div className={styles.workList}>
+							{automations.map((row) => (
+								<button
+									className={styles.miniRow}
+									data-bots-automation-row={row.row}
+									key={row.row}
+									onClick={() => setSelectedAutomationId(row.row)}
+									type="button"
+								>
+									<CalendarMonthIcon />
+									<span className={styles.miniRowName}>{row.name}</span>
+								</button>
+							))}
+						</div>
+					)}
+				</div>
+			)}
+
+			<PanelArtifactsSection narrow={narrow} onCloseDesktop={onClose} session={bot.session} thingsHold={thingsHold} />
+
+			<div className={styles.panelActionList}>
+				<Button density="compact" disabled={busyAction} hierarchy="secondary" onClick={onTogglePin}>
+					{bot.pinned ? t("unpin") : t("pin")}
+				</Button>
+				<Button density="compact" disabled={busyAction} hierarchy="secondary" onClick={onDuplicate}>
+					{t("duplicate")}
+				</Button>
+				<Button
+					density="compact"
+					disabled={busyAction}
+					hierarchy="secondary"
+					iconStart={<ArchiveIcon />}
+					onClick={onArchive}
+				>
+					{t("archive")}
+				</Button>
+				{developerMode && (
+					<>
+						<SaveSkillButton session={bot.session} />
+						<Button density="compact" hierarchy="secondary" iconStart={<SettingsIcon />} onClick={onOpenSettings}>
+							{t("settings")}
+						</Button>
+						<Button
+							density="compact"
+							hierarchy="secondary"
+							iconStart={<CodeIcon />}
+							onClick={() =>
+								links.open({ kind: "workspace", workspace: bot.session }, { kind: "app", app: CodingApp })
+							}
+						>
+							{t("openInCoding")}
+						</Button>
+					</>
+				)}
+				{!confirmingDelete ? (
+					<Button
+						density="compact"
+						disabled={busyAction}
+						hierarchy="tertiary"
+						iconStart={<DeleteIcon />}
+						onClick={onStartDelete}
+						semantic="negative"
+					>
+						{t("deleteBot")}
+					</Button>
+				) : (
+					<div className={styles.confirmRow}>
+						<Button density="compact" disabled={busyAction} onClick={onCancelDelete}>
+							{t("cancel")}
+						</Button>
+						<Button
+							density="compact"
+							disabled={busyAction}
+							hierarchy="primary"
+							onClick={onDelete}
+							semantic="negative"
+						>
+							{t("confirmDelete")}
+						</Button>
+					</div>
+				)}
+			</div>
+			{actionError !== undefined && <ErrorLine text={actionError} />}
+
+			{selectedAutomation !== undefined && (
+				<AutomationDetailSheet
+					automation={selectedAutomation}
+					onClose={() => setSelectedAutomationId(undefined)}
+				/>
+			)}
+			{createRoutineOpen && (
+				<RoutineFormSheet
+					bots={[bot]}
+					initialSession={bot.session}
+					onClose={() => setCreateRoutineOpen(false)}
+				/>
+			)}
 		</div>
 	);
 }
@@ -640,6 +941,7 @@ function SaveSkillButton({ session }: { readonly session: SessionId }) {
 export function BotPanel({
 	bot,
 	automations,
+	automationsAvailable,
 	narrow,
 	developerMode,
 	onClose,
@@ -650,7 +952,6 @@ export function BotPanel({
 	onDelete,
 }: BotPanelProps) {
 	const { t } = useMessages(messages);
-	const links = useLinks();
 	const SessionVoiceSettings = useComponent(SESSION_VOICE_SETTINGS_TOKEN);
 	const [tab, setTab] = useState<PanelTab>("identity");
 	const [name, setName] = useState(bot.name);
@@ -663,6 +964,7 @@ export function BotPanel({
 	const [showAvatarPicker, setShowAvatarPicker] = useState(false);
 	const [showConsumerAdvanced, setShowConsumerAdvanced] = useState(false);
 	const [shareOpen, setShareOpen] = useState(false);
+	const [privacyRefreshTick, setPrivacyRefreshTick] = useState(0);
 	const [confirmingDelete, setConfirmingDelete] = useState(false);
 	const [busyAction, setBusyAction] = useState(false);
 	const [actionError, setActionError] = useState<string>();
@@ -672,10 +974,15 @@ export function BotPanel({
 	}, [bot.name]);
 
 	const profileHold = useThing(BotProfileKind, bot.session, bot.profileId, PROFILE_READ);
-	const sessionWsHold = useWorkspace(bot.session, NO_READ);
+	const sessionWsHold = useWorkspace(bot.session, SESSION_WS_READ);
 	const editProfile = profileHold.kind === "ready" ? profileHold.held.can.edit : undefined;
 	const renameWs = sessionWsHold.kind === "ready" ? sessionWsHold.held.can.rename : undefined;
 	const canShare = sessionWsHold.kind === "ready" && sessionWsHold.held.can.share !== undefined;
+	const canMakeAutomation =
+		automationsAvailable &&
+		sessionWsHold.kind === "ready" &&
+		sessionWsHold.held.can.make !== undefined &&
+		mayMake(sessionWsHold.held.data.makes, { name: AUTOMATION_KIND });
 	const canSaveIdentity = editProfile !== undefined || renameWs !== undefined;
 	const action = useAction();
 
@@ -857,117 +1164,38 @@ export function BotPanel({
 			{tab === "memory" && <ConsumerMemoryTab developerMode={developerMode} session={bot.session} />}
 
 			{tab === "manage" && (
-				<div className={styles.panelSection}>
-					{canShare && (
-						<div className={styles.shareCard}>
-							<Text className={styles.panelHint}>{t("shareBotHint")}</Text>
-							<Button
-								density="compact"
-								hierarchy="primary"
-								iconStart={<GroupIcon />}
-								onClick={() => setShareOpen(true)}
-							>
-								{t("shareBot")}
-							</Button>
-						</div>
-					)}
-
-					{automations.length > 0 && (
-						<div className={styles.field}>
-							<span className={styles.fieldLabel}>{t("automationsForBot")}</span>
-							<div className={styles.workList}>
-								{automations.map((row) => (
-									<button
-										className={styles.miniRow}
-										key={row.row}
-										onClick={() => links.open({ kind: "thing", workspace: row.parent, thing: row.row })}
-										type="button"
-									>
-										<CalendarMonthIcon />
-										<span className={styles.miniRowName}>{row.name}</span>
-									</button>
-								))}
-							</div>
-						</div>
-					)}
-
-					<div className={styles.panelActionList}>
-						<Button
-							density="compact"
-							disabled={busyAction}
-							hierarchy="secondary"
-							onClick={() => void runContactAction(() => onTogglePin(bot))}
-						>
-							{bot.pinned ? t("unpin") : t("pin")}
-						</Button>
-						<Button
-							density="compact"
-							disabled={busyAction}
-							hierarchy="secondary"
-							onClick={() => void runContactAction(() => onDuplicate(bot))}
-						>
-							{t("duplicate")}
-						</Button>
-						<Button
-							density="compact"
-							disabled={busyAction}
-							hierarchy="secondary"
-							iconStart={<ArchiveIcon />}
-							onClick={() => void runContactAction(() => onArchive(bot))}
-						>
-							{t("archive")}
-						</Button>
-						{developerMode && (
-							<>
-								<SaveSkillButton session={bot.session} />
-								<Button density="compact" hierarchy="secondary" iconStart={<SettingsIcon />} onClick={onOpenSettings}>
-									{t("settings")}
-								</Button>
-								<Button
-									density="compact"
-									hierarchy="secondary"
-									iconStart={<CodeIcon />}
-									onClick={() =>
-										links.open({ kind: "workspace", workspace: bot.session }, { kind: "app", app: CodingApp })
-									}
-								>
-									{t("openInCoding")}
-								</Button>
-							</>
-						)}
-						{!confirmingDelete ? (
-							<Button
-								density="compact"
-								disabled={busyAction}
-								hierarchy="tertiary"
-								iconStart={<DeleteIcon />}
-								onClick={() => setConfirmingDelete(true)}
-								semantic="negative"
-							>
-								{t("deleteBot")}
-							</Button>
-						) : (
-							<div className={styles.confirmRow}>
-								<Button density="compact" disabled={busyAction} onClick={() => setConfirmingDelete(false)}>
-									{t("cancel")}
-								</Button>
-								<Button
-									density="compact"
-									disabled={busyAction}
-									hierarchy="primary"
-									onClick={() => void runContactAction(() => onDelete(bot))}
-									semantic="negative"
-								>
-									{t("confirmDelete")}
-								</Button>
-							</div>
-						)}
-					</div>
-					{actionError !== undefined && <ErrorLine text={actionError} />}
-				</div>
+				<ManageTabContent
+					actionError={actionError}
+					automations={automations}
+					bot={bot}
+					busyAction={busyAction}
+					canMakeAutomation={canMakeAutomation}
+					canShare={canShare}
+					confirmingDelete={confirmingDelete}
+					developerMode={developerMode}
+					narrow={narrow}
+					onArchive={() => void runContactAction(() => onArchive(bot))}
+					onCancelDelete={() => setConfirmingDelete(false)}
+					onClose={onClose}
+					onDelete={() => void runContactAction(() => onDelete(bot))}
+					onDuplicate={() => void runContactAction(() => onDuplicate(bot))}
+					onOpenSettings={onOpenSettings}
+					onOpenShare={() => setShareOpen(true)}
+					onStartDelete={() => setConfirmingDelete(true)}
+					onTogglePin={() => void runContactAction(() => onTogglePin(bot))}
+					privacyRefreshTick={privacyRefreshTick}
+				/>
 			)}
 
-			{shareOpen && <ManageDialog onClose={() => setShareOpen(false)} workspace={bot.session} />}
+			{shareOpen && (
+				<ManageDialog
+					onClose={() => {
+						setShareOpen(false);
+						setPrivacyRefreshTick((n) => n + 1);
+					}}
+					workspace={bot.session}
+				/>
+			)}
 		</>
 	);
 

@@ -22,11 +22,16 @@ import {
 	WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import { MachineId } from "@earendil-works/pi-roam/v1/environments";
+import { WidgetKind } from "@earendil-works/pi-roam/v1/html-widgets";
+import { DocumentKind } from "@earendil-works/pi-roam/v1/markdown-documents";
 import { ModelChoiceOrNull, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { messages } from "./messages.ts";
 import { botsPlugin } from "./plugin.ts";
 
 export { messages } from "./messages.ts";
+
+export const REMEMBER_TOOL_NAME = "work__bots__tools__remember";
+export const FORGET_TOOL_NAME = "work__bots__tools__forget";
 
 /** The Bots app id (`work.bots.app`). */
 export const BotsApp = botsPlugin.app("app");
@@ -309,4 +314,10 @@ export const AllAutomations = botsPlugin.selection("all-automations", {
 		{ by: "summary", field: "nextAt", dir: "asc" },
 		{ by: "name", dir: "asc" },
 	],
+});
+
+export const AllArtifacts = botsPlugin.selection("all-artifacts", {
+	kinds: [WidgetKind, DocumentKind],
+	depth: "everything",
+	sort: [{ by: "touchedAt", dir: "desc" }],
 });

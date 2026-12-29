@@ -59,6 +59,7 @@ import {
 	slugifyBotFolder,
 } from "./bot-status.ts";
 import {
+	AllArtifacts,
 	AllAutomations,
 	AllBots,
 	AllSessions,
@@ -378,7 +379,7 @@ function capNotesToBudget<T extends { readonly text: string }>(notes: readonly T
 export default defineFacet((host) => {
 	serveStore(host);
 	serveMarks(host, [BotPinned]);
-	serveSelections(host, [AllBots, AllSessions, AllAutomations]);
+	serveSelections(host, [AllBots, AllSessions, AllAutomations, AllArtifacts]);
 
 	thingServer(host, BotProfileKind, {
 		implement: ({ thing, self }) => {

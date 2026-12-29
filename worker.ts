@@ -5,12 +5,13 @@ import {
 	BotMemoryNotes,
 	BotProfileKind,
 	type BotPromptBundle,
+	FORGET_TOOL_NAME,
 	MAX_MEMORY_NOTE_CHARS,
+	REMEMBER_TOOL_NAME,
 } from "./contract.ts";
 import { looksLikeSecret, secretRefusalMessage } from "./secret-guard.ts";
 
-export const REMEMBER_TOOL_NAME = "work__bots__tools__remember";
-export const FORGET_TOOL_NAME = "work__bots__tools__forget";
+export { FORGET_TOOL_NAME, REMEMBER_TOOL_NAME } from "./contract.ts";
 
 /** Strips control chars/newlines and escapes XML angle brackets so user/memory data can never break out of prompt tags. */
 export function sanitizePromptField(raw: string): string {

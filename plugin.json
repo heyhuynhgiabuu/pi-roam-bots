@@ -9,9 +9,12 @@
 		"pi.coding",
 		"pi.harness",
 		"pi.home",
+		"pi.html-widgets",
 		"pi.layout",
+		"pi.markdown-documents",
 		"pi.preferences",
 		"pi.prompt",
+		"pi.search",
 		"pi.sessions",
 		"pi.things",
 		"pi.transcript"

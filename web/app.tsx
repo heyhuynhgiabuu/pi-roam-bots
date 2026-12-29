@@ -2,36 +2,42 @@ import { Drawer } from "@earendil-works/elanor-react";
 import { MyMarks, reportError, type SessionId, Workspace, type WorkspaceId, withTicks } from "@earendil-works/pi-roam/v1";
 import {
 	type AppProps,
+	ArrowBackIcon,
 	CheckIcon,
 	DescriptionIcon,
 	homePath,
 	HostedView,
 	MenuIcon,
 	navigate,
+	type OnPiece,
 	PiMark,
 	Settings,
+	type Target,
 	useAction,
 	useHeld,
 	useHost,
 	useLinks,
 	useMessages,
+	useNames,
 	useNarrowViewport,
 	useSheet,
+	useTargetNames,
 } from "@earendil-works/pi-roam/v1/web";
 import { TitleBarItem } from "@earendil-works/pi-roam/v1/web/chrome";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { BotTemplate } from "../bot-templates.ts";
 import { BotCreator, BotPinned, BotsApp } from "../contract.ts";
 import { messages } from "../messages.ts";
 import { AutomationsView } from "./automations-view.tsx";
 import { BotFormSheet } from "./bot-form.tsx";
 import { BotSessionView } from "./bot-view.tsx";
-import type { BotItem } from "./bots-data.ts";
+import type { BotArtifactItem, BotItem } from "./bots-data.ts";
 import { BotsDataProvider, useBotsData } from "./bots-data-provider.tsx";
 import styles from "./bots.module.css";
 import { BotsConsumerProvider } from "./consumer-context.tsx";
-import { useDeveloperMode } from "./consumer-prefs.ts";
+import { useChatTextSize, useDeveloperMode } from "./consumer-prefs.ts";
 import { BotsHome } from "./home.tsx";
+import { filterInboxForMode } from "./inbox-hook.ts";
 import { ReportsView } from "./reports-view.tsx";
 import {
 	botsRoute,
@@ -43,13 +49,70 @@ import {
 	shouldNavigateHomeForRoute,
 	WORK,
 } from "./route.ts";
+import { SearchSheet } from "./search-sheet.tsx";
 import { BotsSidebar } from "./sidebar.tsx";
 import { WorkView } from "./work-view.tsx";
 
 type ModalState =
 	| { readonly kind: "none" }
 	| { readonly kind: "create"; readonly template?: BotTemplate }
-	| { readonly kind: "promote"; readonly session: WorkspaceId; readonly name: string };
+	| { readonly kind: "promote"; readonly session: WorkspaceId; readonly name: string }
+	| { readonly kind: "search" };
+
+const EMPTY_TARGET_NAMES = {} as const;
+
+function HostedThingView({
+	target,
+	piece,
+	onPiece,
+	botsBySession,
+	artifacts,
+	onOpenSession,
+	onBackToReports,
+}: {
+	readonly target: Extract<Target, { readonly kind: "thing" }>;
+	readonly piece: readonly string[];
+	readonly onPiece: OnPiece;
+	readonly botsBySession: ReadonlyMap<SessionId, BotItem>;
+	readonly artifacts: readonly BotArtifactItem[];
+	readonly onOpenSession: (session: SessionId) => void;
+	readonly onBackToReports: () => void;
+}) {
+	const { t } = useMessages(messages);
+	const names = useNames();
+	const parentBot = botsBySession.get(target.workspace as SessionId);
+	const knownArtifact = artifacts.find((item) => item.thing === target.thing);
+	const targetNamesQuery = useMemo(
+		() => (knownArtifact === undefined ? { things: [target.thing], at: target.workspace } : EMPTY_TARGET_NAMES),
+		[knownArtifact, target.thing, target.workspace],
+	);
+	const targetNames = useTargetNames(targetNamesQuery);
+	const resolvedThing = targetNames.things.get(target.thing);
+	const title =
+		knownArtifact?.name ||
+		(resolvedThing !== undefined ? names.thing(resolvedThing.kind, resolvedThing.name) : "") ||
+		t("boardOrDocFallback");
+
+	return (
+		<div className={styles.thingViewRoot}>
+			<header className={styles.thingHeader} data-bots-thing-header="">
+				<button
+					className={styles.thingBackBtn}
+					data-bots-thing-back=""
+					onClick={() => (parentBot !== undefined ? onOpenSession(parentBot.session) : onBackToReports())}
+					type="button"
+				>
+					<ArrowBackIcon />
+					<span>{parentBot !== undefined ? parentBot.name : t("back")}</span>
+				</button>
+				<span className={styles.thingHeaderTitle}>{title}</span>
+			</header>
+			<div className={styles.thingViewBody}>
+				<HostedView onPiece={onPiece} piece={piece} target={target} />
+			</div>
+		</div>
+	);
+}
 
 export function BotsAppView(props: AppProps<BotsRouteValue>) {
 	return (
@@ -67,6 +130,7 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 	const sheet = useSheet();
 	const data = useBotsData();
 	const { developerMode } = useDeveloperMode(data.hasPiRoot);
+	const { chatTextSize } = useChatTextSize();
 
 	const [collapsed, setCollapsed] = useState(false);
 	const [desktopPanelOpen, setDesktopPanelOpen] = useState(false);
@@ -191,6 +255,13 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 	};
 
 	const settingsTargetWorkspace = data.hasPiRoot ? data.piWorkspace : data.firstAccessibleWorkspace;
+	const visibleAutomations = developerMode
+		? data.automations
+		: data.automations.filter((row) => data.botsBySession.has(row.parent as SessionId));
+	const visibleInbox = useMemo(
+		() => filterInboxForMode(data.inbox, { developerMode, botsBySession: data.botsBySession }),
+		[data.inbox, developerMode, data.botsBySession],
+	);
 
 	let main: React.ReactNode;
 	switch (screen.kind) {
@@ -214,7 +285,12 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 			break;
 		case "thing":
 			main = (
-				<HostedView
+				<HostedThingView
+					artifacts={data.artifacts}
+					botsBySession={data.botsBySession}
+					key={`${screen.target.workspace}:${screen.target.thing}`}
+					onBackToReports={() => openRoute(REPORTS)}
+					onOpenSession={openSession}
 					onPiece={(piece, how) =>
 						how === "replace" ? route.replace(route.value, piece) : route.go(route.value, piece)
 					}
@@ -227,6 +303,7 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 			main = (
 				<BotSessionView
 					automations={data.automations.filter((row) => row.parent === screen.session)}
+					automationsAvailable={data.automationsAvailable}
 					bot={activeBot}
 					developerMode={developerMode}
 					key={screen.session}
@@ -247,10 +324,13 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 		case "reports":
 			main = (
 				<ReportsView
-					automations={data.automations}
+					artifacts={data.artifacts}
+					automations={visibleAutomations}
 					bots={data.bots}
 					botsBySession={data.botsBySession}
+					inbox={visibleInbox}
 					onOpenSession={openSession}
+					onOpenWorkRequest={(request) => openRoute({ kind: "work", request })}
 				/>
 			);
 			break;
@@ -258,25 +338,37 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 			main = (
 				<WorkView
 					botsBySession={data.botsBySession}
-					inbox={data.inbox}
+					inbox={visibleInbox}
 					onSelectRequest={(request) => route.go(request ? { kind: "work", request } : WORK)}
 					selectedRequest={screen.request}
 				/>
 			);
 			break;
 		case "automations":
-			main = <AutomationsView automations={data.automations} botsBySession={data.botsBySession} />;
+			main = (
+				<AutomationsView
+					automations={visibleAutomations}
+					automationsAvailable={data.automationsAvailable}
+					bots={data.bots}
+					botsBySession={data.botsBySession}
+				/>
+			);
 			break;
 		case "home":
 			main = (
 				<BotsHome
 					bots={data.bots}
+					botsBySession={data.botsBySession}
 					canCreateBot={data.writableSpaces.length > 0}
 					defaultWorkspace={data.defaultTargetWorkspace}
 					developerMode={developerMode}
+					inbox={visibleInbox}
 					narrow={narrow}
 					onNewBot={() => setModal({ kind: "create" })}
 					onOpenBot={openSession}
+					onOpenSearch={() => setModal({ kind: "search" })}
+					onOpenWork={() => openRoute(WORK)}
+					onOpenWorkRequest={(request) => openRoute({ kind: "work", request })}
 					onPickTemplate={(template) => setModal({ kind: "create", template })}
 					onStartedChat={openSession}
 					piWorkspace={data.piWorkspace}
@@ -292,6 +384,7 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 			collapsed={!narrow && collapsed}
 			data={data}
 			developerMode={developerMode}
+			inbox={visibleInbox}
 			onArchive={(bot) => handleArchive(bot).catch((error) => reportError("work.bots.archive", error))}
 			onDelete={(bot) => handleDelete(bot).catch((error) => reportError("work.bots.delete", error))}
 			onDuplicate={(bot) => handleDuplicate(bot).catch((error) => reportError("work.bots.duplicate", error))}
@@ -299,6 +392,10 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 			onNewBot={() => {
 				if (sheet.isOpen("rail")) sheet.close();
 				setModal({ kind: "create" });
+			}}
+			onOpenSearch={() => {
+				if (sheet.isOpen("rail")) sheet.close();
+				setModal({ kind: "search" });
 			}}
 			onOpenSession={openSession}
 			onPromoteSession={(session, name) => {
@@ -317,11 +414,11 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 			screen.kind === "work" ||
 			screen.kind === "automations");
 	const unreadReports = data.bots.filter((b) => b.status.kind === "unread").length;
-	const workCount = data.inbox.totalCount;
+	const workCount = visibleInbox.totalCount;
 
 	return (
 		<BotsConsumerProvider value={!developerMode}>
-			<div className={styles.appShell}>
+			<div className={styles.appShell} data-chat-text-size={chatTextSize}>
 			{narrow && (
 				<TitleBarItem id="work.bots.menu">
 					<button
@@ -422,6 +519,14 @@ function BotsAppShell({ root, path, focus, route }: AppProps<BotsRouteValue>) {
 					session={modal.session}
 					sessionName={modal.name}
 					writableSpaces={data.writableSpaces}
+				/>
+			)}
+			{modal.kind === "search" && (
+				<SearchSheet
+					data={data}
+					developerMode={developerMode}
+					onClose={() => setModal({ kind: "none" })}
+					onSelectSession={(session) => openSession(session)}
 				/>
 			)}
 			</div>

@@ -11,6 +11,7 @@ import {
 	InboxIcon,
 	navigate,
 	PiMark,
+	SearchIcon,
 	SettingsIcon,
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
@@ -19,12 +20,21 @@ import { formatBotStatusSubtitle } from "../bot-status.ts";
 import { BotsApp } from "../contract.ts";
 import { messages } from "../messages.ts";
 import { BotMascot } from "./bot-mascot.tsx";
-import { type BotItem, type BotsData, groupBotsBySpace, type OtherChatItem } from "./bots-data.ts";
+import {
+	type BotItem,
+	type BotsData,
+	filterUnreadBots,
+	groupBotsBySpace,
+	isBotNeedsAttention,
+	type OtherChatItem,
+} from "./bots-data.ts";
 import styles from "./bots.module.css";
+import type { BotsInbox } from "./inbox-hook.ts";
 import { AUTOMATIONS, type BotsRouteValue, HOME, REPORTS, SETTINGS, WORK } from "./route.ts";
 
 export type SidebarProps = {
 	readonly data: BotsData;
+	readonly inbox: BotsInbox;
 	readonly developerMode: boolean;
 	readonly activeSession: SessionId | undefined;
 	readonly activeRoute: BotsRouteValue["kind"];
@@ -33,6 +43,7 @@ export type SidebarProps = {
 	readonly onNavigateRoute: (next: BotsRouteValue) => void;
 	readonly onOpenSession: (session: SessionId, openPanel?: boolean) => void;
 	readonly onNewBot: () => void;
+	readonly onOpenSearch: () => void;
 	readonly onPromoteSession: (session: WorkspaceId, name: string) => void;
 	readonly onTogglePin: (bot: BotItem) => Promise<void>;
 	readonly onDuplicate: (bot: BotItem) => Promise<void>;
@@ -172,6 +183,14 @@ function BotSidebarRow({
 	);
 }
 
+function UnreadFilterIcon() {
+	return (
+		<svg aria-hidden="true" className={styles.svgIcon} fill="none" viewBox="0 0 20 20">
+			<path d="M3.5 5.5h13M6 10h8M8.5 14.5h3" stroke="currentColor" strokeLinecap="round" strokeWidth="1.6" />
+		</svg>
+	);
+}
+
 function OtherChatRow({
 	chat,
 	active,
@@ -205,6 +224,7 @@ function OtherChatRow({
 
 export function BotsSidebar({
 	data,
+	inbox,
 	developerMode,
 	activeSession,
 	activeRoute,
@@ -213,6 +233,7 @@ export function BotsSidebar({
 	onNavigateRoute,
 	onOpenSession,
 	onNewBot,
+	onOpenSearch,
 	onPromoteSession,
 	onTogglePin,
 	onDuplicate,
@@ -221,6 +242,7 @@ export function BotsSidebar({
 }: SidebarProps) {
 	const { t } = useMessages(messages);
 	const [showAllOthers, setShowAllOthers] = useState(false);
+	const [unreadOnly, setUnreadOnly] = useState(false);
 	const [openMenuSession, setOpenMenuSession] = useState<SessionId | undefined>(undefined);
 	const [collapsedSpaces, setCollapsedSpaces] = useState<ReadonlySet<WorkspaceId>>(() => new Set());
 
@@ -248,18 +270,25 @@ export function BotsSidebar({
 	}, [openMenuSession]);
 
 	const visibleOthers = showAllOthers ? data.otherChats : data.otherChats.slice(0, 10);
-	const workCount = data.inbox.totalCount;
-	const workLabel = data.inbox.overflow ? `${workCount}+` : workCount > 0 ? `${workCount}` : undefined;
-	const autoCount = data.automations.length;
+	const workCount = inbox.totalCount;
+	const workLabel = inbox.overflow ? `${workCount}+` : workCount > 0 ? `${workCount}` : undefined;
+	const autoCount = developerMode
+		? data.automations.length
+		: data.automations.filter((row) => data.botsBySession.has(row.parent as SessionId)).length;
 	const unreadReports = data.bots.filter((b) => b.status.kind === "unread").length;
 
-	const spaceGroups = groupBotsBySpace(data.bots, {
+	const unreadCount = data.bots.filter(isBotNeedsAttention).length;
+	const visibleBots = unreadOnly ? filterUnreadBots(data.bots) : data.bots;
+
+	const groupOptions = {
 		piWorkspace: data.piWorkspace,
 		defaultTargetWorkspace: data.defaultTargetWorkspace,
 		myBotsLabel: t("myBots"),
 		sharedBotsLabel: t("sharedBots"),
-	});
-	const showSpaceGroups = spaceGroups.length > 1;
+	};
+	const allSpaceGroups = groupBotsBySpace(data.bots, groupOptions);
+	const spaceGroups = unreadOnly ? groupBotsBySpace(visibleBots, groupOptions) : allSpaceGroups;
+	const showSpaceGroups = allSpaceGroups.length > 1;
 
 	const toggleSpace = (key: WorkspaceId) => {
 		setCollapsedSpaces((prev) => {
@@ -272,7 +301,7 @@ export function BotsSidebar({
 
 	const canCreateBot = data.writableSpaces.length > 0;
 	const showWorkNav = developerMode || workCount > 0;
-	const showAutomationsNav = data.automationsAvailable && (developerMode || autoCount > 0);
+	const showAutomationsNav = data.automationsAvailable && (developerMode || autoCount > 0 || data.bots.length > 0);
 	const showOtherChats = developerMode && data.otherChats.length > 0;
 
 	const renderBotRow = (bot: BotItem) => (
@@ -313,6 +342,16 @@ export function BotsSidebar({
 		return (
 			<aside aria-label={t("bots")} className={styles.railCollapsed}>
 				<div className={styles.railCollapsedTop}>
+					<button
+						aria-label={t("searchTitle")}
+						className={styles.iconBtn}
+						data-bots-search-trigger=""
+						onClick={onOpenSearch}
+						title={t("searchTitle")}
+						type="button"
+					>
+						<SearchIcon />
+					</button>
 					{canCreateBot && (
 						<button
 							aria-label={t("newBot")}
@@ -324,7 +363,21 @@ export function BotsSidebar({
 							<AddIcon />
 						</button>
 					)}
-					{data.bots.slice(0, 8).map((bot) => (
+					<button
+						aria-label={t("unreadOnlyFilter")}
+						aria-pressed={unreadOnly}
+						className={unreadOnly ? styles.iconBtnActive : styles.iconBtn}
+						data-bots-unread-toggle=""
+						onClick={() => setUnreadOnly((curr) => !curr)}
+						title={t("unreadOnlyFilter")}
+						type="button"
+					>
+						<span className={styles.railIconWrap}>
+							<UnreadFilterIcon />
+							{unreadCount > 0 && <span className={styles.railUnreadDot} />}
+						</span>
+					</button>
+					{visibleBots.slice(0, 8).map((bot) => (
 						<button
 							aria-current={activeSession === bot.session ? "page" : undefined}
 							aria-label={bot.name}
@@ -369,20 +422,60 @@ export function BotsSidebar({
 			<div className={styles.sidebarScroll}>
 				<div className={styles.sectionHeader}>
 					<span className={styles.sectionTitle}>{t("bots")}</span>
-					{canCreateBot && (
+					<div className={styles.sectionActions}>
 						<button
-							aria-label={t("newBot")}
-							className={styles.iconBtn}
-							onClick={onNewBot}
-							title={t("newBot")}
+							aria-label={t("unreadOnlyFilter")}
+							aria-pressed={unreadOnly}
+							className={unreadOnly ? styles.unreadToggleBtnActive : styles.unreadToggleBtn}
+							data-bots-unread-toggle=""
+							onClick={() => setUnreadOnly((curr) => !curr)}
+							title={t("unreadOnlyFilter")}
 							type="button"
 						>
-							<AddIcon />
+							<UnreadFilterIcon />
+							{unreadCount > 0 && (
+								<span className={styles.unreadToggleCount} data-bots-unread-count="">
+									{unreadCount > 99 ? "99+" : unreadCount}
+								</span>
+							)}
 						</button>
-					)}
+						<button
+							aria-label={t("searchTitle")}
+							className={styles.iconBtn}
+							data-bots-search-trigger=""
+							onClick={onOpenSearch}
+							title={t("searchTitle")}
+							type="button"
+						>
+							<SearchIcon />
+						</button>
+						{canCreateBot && (
+							<button
+								aria-label={t("newBot")}
+								className={styles.iconBtn}
+								onClick={onNewBot}
+								title={t("newBot")}
+								type="button"
+							>
+								<AddIcon />
+							</button>
+						)}
+					</div>
 				</div>
 
-				{showSpaceGroups ? (
+				{unreadOnly && visibleBots.length === 0 ? (
+					<div className={styles.unreadEmpty} data-bots-unread-empty="">
+						<span className={styles.unreadEmptyText}>{t("unreadEmptyTitle")}</span>
+						<button
+							className={styles.unreadResetBtn}
+							data-bots-unread-reset=""
+							onClick={() => setUnreadOnly(false)}
+							type="button"
+						>
+							{t("unreadShowAll")}
+						</button>
+					</div>
+				) : showSpaceGroups ? (
 					<div className={styles.spaceGroups}>
 						{spaceGroups.map((group) => {
 							const expanded = !collapsedSpaces.has(group.key);
@@ -404,7 +497,7 @@ export function BotsSidebar({
 						})}
 					</div>
 				) : (
-					<div className={styles.botList}>{data.bots.map(renderBotRow)}</div>
+					<div className={styles.botList}>{visibleBots.map(renderBotRow)}</div>
 				)}
 
 				<nav aria-label={t("app")} className={styles.navSection}>

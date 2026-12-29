@@ -24,6 +24,7 @@ import { BotsTile } from "./web/home-tile.tsx";
 import { ProfileSettingsSection } from "./web/profile-settings.tsx";
 import { botsRoute, SETTINGS } from "./web/route.ts";
 import { BotsSessionStripView } from "./web/session-strip.tsx";
+import { registerBotToolCards } from "./web/tool-cards.ts";
 
 const PROFILE_READ = ["shape", "color", "expression", "role", "pinned"] as const;
 
@@ -63,9 +64,10 @@ export default defineFacet((_host, self) => {
 	});
 	homePart(self, { slot: "tile", part: botsPlugin.id("tile"), component: BotsTile });
 	preferenceSection(self, {
-		name: "profile",
+		name: "bots-profile",
 		title: messages.message("profileSectionTitle"),
 		icon: PersonIcon,
 		component: ProfileSettingsSection,
 	});
+	registerBotToolCards(self);
 });

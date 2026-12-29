@@ -198,6 +198,7 @@ export function BotSessionView({
 	bot,
 	sessionName,
 	automations,
+	automationsAvailable,
 	narrow,
 	developerMode,
 	panelOpen,
@@ -213,6 +214,7 @@ export function BotSessionView({
 	readonly bot: BotItem | undefined;
 	readonly sessionName: string;
 	readonly automations: readonly SelectionRow<ThingId>[];
+	readonly automationsAvailable: boolean;
 	readonly narrow: boolean;
 	readonly developerMode: boolean;
 	readonly panelOpen: boolean;
@@ -341,6 +343,7 @@ export function BotSessionView({
 				{bot !== undefined && panelOpen && (
 					<BotPanel
 						automations={automations}
+						automationsAvailable={automationsAvailable}
 						bot={bot}
 						developerMode={developerMode}
 						key={bot.profileId}

@@ -1,4 +1,4 @@
-import type { SelectionRow, SessionId, ThingId, WorkspaceId } from "@earendil-works/pi-roam/v1";
+import type { EpochMs, SelectionRow, SessionId, ThingId, WorkspaceId } from "@earendil-works/pi-roam/v1";
 import type { BotAvatar, BotStatus } from "../bot-status.ts";
 import type { BotProfileId } from "../contract.ts";
 import type { BotsInbox } from "./inbox-hook.ts";
@@ -37,6 +37,14 @@ export type OtherChatItem = {
 	readonly status: BotStatus;
 };
 
+export type BotArtifactItem = {
+	readonly thing: ThingId;
+	readonly session: SessionId;
+	readonly kind: "widget" | "document";
+	readonly name: string;
+	readonly touchedAt: EpochMs;
+};
+
 export type BotsData = {
 	readonly loading: boolean;
 	readonly hasPiRoot: boolean;
@@ -49,8 +57,18 @@ export type BotsData = {
 	readonly otherChats: readonly OtherChatItem[];
 	readonly automations: readonly SelectionRow<ThingId>[];
 	readonly automationsAvailable: boolean;
+	readonly artifacts: readonly BotArtifactItem[];
 	readonly inbox: BotsInbox;
 };
+
+export function isBotNeedsAttention(bot: Pick<BotItem, "status">): boolean {
+	const { badge } = bot.status;
+	return badge === "unread" || badge === "question" || badge === "failed";
+}
+
+export function filterUnreadBots<T extends Pick<BotItem, "status">>(bots: readonly T[]): readonly T[] {
+	return bots.filter(isBotNeedsAttention);
+}
 
 const SHARED_GROUP_KEY = "__shared__" as WorkspaceId;
 

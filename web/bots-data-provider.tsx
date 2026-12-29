@@ -7,21 +7,35 @@ import {
 	type SessionId,
 	sessionOf,
 	type ThingId,
+	ThingKindsView,
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
+import { WidgetKind } from "@earendil-works/pi-roam/v1/html-widgets";
+import { DocumentKind } from "@earendil-works/pi-roam/v1/markdown-documents";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
-import { useRolePlaces, useSelection, useWorkspace } from "@earendil-works/pi-roam/v1/web";
+import { useHeld, useRolePlaces, useSelection, useWorkspace } from "@earendil-works/pi-roam/v1/web";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { deriveBotStatus, normalizeAvatar, sortBots } from "../bot-status.ts";
-import { AllAutomations, AllBots, AllSessions, BotPinned, type BotProfileId } from "../contract.ts";
+import {
+	AllArtifacts,
+	AllAutomations,
+	AllBots,
+	AllSessions,
+	AUTOMATION_KIND,
+	BotPinned,
+	type BotProfileId,
+} from "../contract.ts";
 import { botsPlugin } from "../plugin.ts";
-import type { BotItem, BotsData, BotSpace, OtherChatItem } from "./bots-data.ts";
+import type { BotArtifactItem, BotItem, BotsData, BotSpace, OtherChatItem } from "./bots-data.ts";
 import { useBotsInbox } from "./inbox-hook.ts";
 
 const BOTS_SCREEN = botsPlugin.id("bots-list");
 const SESSIONS_SCREEN = botsPlugin.id("sessions-list");
 const AUTOMATIONS_SCREEN = botsPlugin.id("automations-list");
+const ARTIFACTS_SCREEN = botsPlugin.id("artifacts-list");
 const PI_INFO = ["info"] as const;
+const KINDS_READ = ["kinds"] as const;
+const KINDS_PARAMS = {} as const;
 const DIRECT_SESSION_READ = ["info", "activity"] as const;
 const ALL_ROLE_FILTER = {} as const;
 const WRITABLE_FILTER = { containers: true as const, makes: { name: SessionWorkspace.name } };
@@ -42,7 +56,7 @@ type RootSnapshot = {
 	readonly botsRows: readonly SelectionRow<ThingId>[];
 	readonly sessionRows: readonly SelectionRow<WorkspaceId>[];
 	readonly automationRows: readonly SelectionRow<ThingId>[];
-	readonly automationsReady: boolean;
+	readonly artifactRows: readonly SelectionRow<ThingId>[];
 };
 
 const EMPTY_DATA: BotsData = {
@@ -57,6 +71,7 @@ const EMPTY_DATA: BotsData = {
 	otherChats: [],
 	automations: [],
 	automationsAvailable: false,
+	artifacts: [],
 	inbox: {
 		ready: false,
 		totalCount: 0,
@@ -111,18 +126,23 @@ function ContainerRootCollector({
 		workspace,
 		screen: `${AUTOMATIONS_SCREEN}:${workspace}`,
 	});
+	const artifactsHold = useSelection(AllArtifacts, {
+		workspace,
+		screen: `${ARTIFACTS_SCREEN}:${workspace}`,
+	});
 
 	const loading = botsHold.kind === "loading" || sessionsHold.kind === "loading";
 	const botsRows = botsHold.kind === "ready" ? (botsHold.rows as readonly SelectionRow<ThingId>[]) : EMPTY_THING_ROWS;
 	const sessionRows =
 		sessionsHold.kind === "ready" ? (sessionsHold.rows as readonly SelectionRow<WorkspaceId>[]) : EMPTY_WORKSPACE_ROWS;
-	const automationsReady = automationsHold.kind === "ready";
 	const automationRows =
 		automationsHold.kind === "ready" ? (automationsHold.rows as readonly SelectionRow<ThingId>[]) : EMPTY_THING_ROWS;
+	const artifactRows =
+		artifactsHold.kind === "ready" ? (artifactsHold.rows as readonly SelectionRow<ThingId>[]) : EMPTY_THING_ROWS;
 
 	useEffect(() => {
-		onReport(workspace, { loading, botsRows, sessionRows, automationRows, automationsReady });
-	}, [workspace, loading, botsRows, sessionRows, automationRows, automationsReady, onReport]);
+		onReport(workspace, { loading, botsRows, sessionRows, automationRows, artifactRows });
+	}, [workspace, loading, botsRows, sessionRows, automationRows, artifactRows, onReport]);
 
 	useEffect(() => () => onRemove(workspace), [workspace, onRemove]);
 
@@ -150,12 +170,17 @@ function DirectSessionRootCollector({
 		workspace,
 		screen: `${AUTOMATIONS_SCREEN}:${workspace}`,
 	});
+	const artifactsHold = useSelection(AllArtifacts, {
+		workspace,
+		screen: `${ARTIFACTS_SCREEN}:${workspace}`,
+	});
 
 	const loading = wsHold.kind === "loading" || botsHold.kind === "loading";
 	const botsRows = botsHold.kind === "ready" ? (botsHold.rows as readonly SelectionRow<ThingId>[]) : EMPTY_THING_ROWS;
-	const automationsReady = automationsHold.kind === "ready";
 	const automationRows =
 		automationsHold.kind === "ready" ? (automationsHold.rows as readonly SelectionRow<ThingId>[]) : EMPTY_THING_ROWS;
+	const artifactRows =
+		artifactsHold.kind === "ready" ? (artifactsHold.rows as readonly SelectionRow<ThingId>[]) : EMPTY_THING_ROWS;
 
 	const sessionRows = useMemo<readonly SelectionRow<WorkspaceId>[]>(() => {
 		if (wsHold.kind !== "ready") return EMPTY_WORKSPACE_ROWS;
@@ -183,8 +208,8 @@ function DirectSessionRootCollector({
 	}, [wsHold, workspace, root.name, root.parentWorkspace]);
 
 	useEffect(() => {
-		onReport(workspace, { loading, botsRows, sessionRows, automationRows, automationsReady });
-	}, [workspace, loading, botsRows, sessionRows, automationRows, automationsReady, onReport]);
+		onReport(workspace, { loading, botsRows, sessionRows, automationRows, artifactRows });
+	}, [workspace, loading, botsRows, sessionRows, automationRows, artifactRows, onReport]);
 
 	useEffect(() => () => onRemove(workspace), [workspace, onRemove]);
 
@@ -193,10 +218,14 @@ function DirectSessionRootCollector({
 
 export function BotsDataProvider({ children }: { readonly children: ReactNode }) {
 	const piHold = useWorkspace(PI_WORKSPACE, PI_INFO);
+	const kindsHold = useHeld(ThingKindsView, KINDS_PARAMS, KINDS_READ);
 	const allPlacesHold = useRolePlaces(PI_WORKSPACE, ALL_ROLE_FILTER);
 	const writableHold = useRolePlaces(PI_WORKSPACE, WRITABLE_FILTER);
 	const inbox = useBotsInbox();
 	const nowMs = useMinuteTick();
+
+	const automationsAvailable =
+		kindsHold.kind === "ready" && Object.hasOwn(kindsHold.held.data.kinds, AUTOMATION_KIND);
 
 	const piInfo = piHold.kind === "ready" ? piHold.held.data.info : undefined;
 	const piRootId = piInfo?.workspace;
@@ -227,7 +256,7 @@ export function BotsDataProvider({ children }: { readonly children: ReactNode })
 				current.botsRows === snapshot.botsRows &&
 				current.sessionRows === snapshot.sessionRows &&
 				current.automationRows === snapshot.automationRows &&
-				current.automationsReady === snapshot.automationsReady
+				current.artifactRows === snapshot.artifactRows
 			) {
 				return prev;
 			}
@@ -289,6 +318,7 @@ export function BotsDataProvider({ children }: { readonly children: ReactNode })
 
 		const loading =
 			allPlacesHold.kind === "loading" ||
+			writableHold.kind === "loading" ||
 			selectionRoots.some((root) => {
 				const snap = snapshots.get(root.workspace);
 				return snap === undefined || snap.loading;
@@ -299,12 +329,12 @@ export function BotsDataProvider({ children }: { readonly children: ReactNode })
 		const seenProfileIds = new Set<ThingId>();
 		const automations: SelectionRow<ThingId>[] = [];
 		const seenAutomationIds = new Set<ThingId>();
-		let automationsAvailable = false;
+		const artifactRows: SelectionRow<ThingId>[] = [];
+		const seenArtifactIds = new Set<ThingId>();
 
 		for (const root of selectionRoots) {
 			const snap = snapshots.get(root.workspace);
 			if (snap === undefined) continue;
-			if (snap.automationsReady) automationsAvailable = true;
 			for (const row of snap.sessionRows) {
 				if (!sessionsById.has(row.row)) sessionsById.set(row.row, row);
 			}
@@ -314,10 +344,18 @@ export function BotsDataProvider({ children }: { readonly children: ReactNode })
 					profileRows.push(row);
 				}
 			}
-			for (const row of snap.automationRows) {
-				if (!seenAutomationIds.has(row.row)) {
-					seenAutomationIds.add(row.row);
-					automations.push(row);
+			if (automationsAvailable) {
+				for (const row of snap.automationRows) {
+					if (!seenAutomationIds.has(row.row)) {
+						seenAutomationIds.add(row.row);
+						automations.push(row);
+					}
+				}
+			}
+			for (const row of snap.artifactRows) {
+				if (!seenArtifactIds.has(row.row)) {
+					seenArtifactIds.add(row.row);
+					artifactRows.push(row);
 				}
 			}
 		}
@@ -381,6 +419,21 @@ export function BotsDataProvider({ children }: { readonly children: ReactNode })
 			});
 		}
 
+		const artifacts: BotArtifactItem[] = [];
+		for (const row of artifactRows) {
+			if (row.kind !== WidgetKind.name && row.kind !== DocumentKind.name) continue;
+			const session = row.parent as SessionId;
+			if (!botsBySession.has(session)) continue;
+			artifacts.push({
+				thing: row.row,
+				session,
+				kind: row.kind === WidgetKind.name ? "widget" : "document",
+				name: row.name,
+				touchedAt: row.touchedAt,
+			});
+		}
+		artifacts.sort((a, b) => b.touchedAt - a.touchedAt || a.name.localeCompare(b.name));
+
 		return {
 			loading,
 			hasPiRoot,
@@ -391,11 +444,23 @@ export function BotsDataProvider({ children }: { readonly children: ReactNode })
 			bots,
 			botsBySession,
 			otherChats,
-			automations,
+			automations: automationsAvailable ? automations : EMPTY_THING_ROWS,
 			automationsAvailable,
+			artifacts,
 			inbox,
 		};
-	}, [allPlacesHold, writableHold, piRootId, piWorkspace, hasPiRoot, selectionRoots, snapshots, inbox, nowMs]);
+	}, [
+		allPlacesHold,
+		writableHold,
+		piRootId,
+		piWorkspace,
+		hasPiRoot,
+		automationsAvailable,
+		selectionRoots,
+		snapshots,
+		inbox,
+		nowMs,
+	]);
 
 	return (
 		<BotsDataContext.Provider value={data}>

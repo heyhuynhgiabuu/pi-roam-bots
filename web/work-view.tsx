@@ -6,7 +6,7 @@ import { messages } from "../messages.ts";
 import { BotMascot } from "./bot-mascot.tsx";
 import type { BotItem } from "./bots-data.ts";
 import styles from "./bots.module.css";
-import type { BotsInbox } from "./inbox-hook.ts";
+import { type BotsInbox, formatRequestTitle } from "./inbox-hook.ts";
 
 function RequestDetailPane({
 	requestId,
@@ -88,12 +88,7 @@ export function WorkView({
 								)}
 								<div className={styles.workRowBody}>
 									<div className={styles.workRowTitle}>
-										{req.description ||
-											(req.title === undefined
-												? t("requestFallback")
-												: typeof req.title === "string"
-													? req.title
-													: text(req.title))}
+										{formatRequestTitle(req, text, t("requestFallback"))}
 									</div>
 									<Text className={styles.workRowMeta}>
 										{bot?.name ?? req.place.replace(/^Root › /, "")}
